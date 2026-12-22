@@ -1,46 +1,44 @@
-# OpenGewerk Haustechnik – Proxmox VE Installer
+# OpenGewerk Haustechnik – Proxmox VE Installer (Vollautomatisch)
 
-Installer für [OpenGewerk Haustechnik](https://github.com/OpenGewerk/opengewerk-haustechnik) – Open-Source-CAFM für technisches Gebäudemanagement – auf Proxmox VE als **VM**.
+Installer für [OpenGewerk Haustechnik](https://github.com/OpenGewerk/opengewerk-haustechnik) – Open-Source-CAFM für technisches Gebäudemanagement – auf Proxmox VE als **VM** mit **vollautomatischer Installation**.
 
 ## Was das Script tut
 
-1. Erstellt eine VM mit 4 vCPU, 8 GB RAM, 80 GB Disk
-2. Lädt Debian 12 Cloud-Init Image herunter
-3. Importiert das Image in die VM
-4. Startet die VM mit DHCP-Netzwerk
-5. Gibt Instructions für die Installation von Docker und OpenGewerk Haustechnik im Gast-System aus
+1. Erstellt eine VM (4 vCPU, 8 GB RAM, 30 GB Disk)
+2. Lädt Debian 12 Cloud-Init Image
+3. Konfiguriert Cloud-Init mit User-Data (SSH-Key + Auto-Install-Script)
+4. Startet die VM
+5. **Installiert automatisch im Gast:**
+   - Docker Engine + Compose
+   - QEMU Guest Agent
+   - OpenGewerk Haustechnik (Release-Paket)
+   - Startet die Anwendung via `docker/start.sh`
+6. Wartet auf Health-Check und berichtet Status
 
 ## Voraussetzung
 
 - Proxmox VE Host (root-Zugang)
-- `qm`, `pvesh`, `pvesm`, `pveam` müssen verfügbar sein
-- Ausreichend Storage (mind. 80 GB frei)
+- SSH-Key auf dem Host (`~/.ssh/id_ed25519.pub` oder `--ssh-key`)
+- Ausreichend Storage (mind. 30 GB frei)
 
 ## Verwendung
 
 ### One-Liner
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/HatchetMan111/HausTechnikServer/main/install/opengewerk-haustechnik.sh)"
-```
-
-### Lokal
-
-```bash
-# Als root auf dem PVE-Host:
-curl -fsSL -o /tmp/install.sh https://raw.githubusercontent.com/HatchetMan111/HausTechnikServer/main/install/opengewerk-haustechnik.sh
-chmod +x /tmp/install.sh
-/tmp/install.sh
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/HatchetMan111/HausTechnikServer/main/install/opengewerk-haustechnik.sh)" -- --disk 30
 ```
 
 ### Mit Optionen
 
 ```bash
-# Non-interaktiv mit fester VM-ID:
-/tmp/install.sh --id 100 --non-interactive
+# Mit fester VM-ID
+curl -fsSL https://raw.githubusercontent.com/HatchetMan111/HausTechnikServer/main/install/opengewerk-haustechnik.sh -o /tmp/install.sh
+chmod +x /tmp/install.sh
+/tmp/install.sh --id 100 --disk 30
 
-# Mit eigener Storage und Ressourcen:
-/tmp/install.sh --id 100 --storage local-lvm --cores 4 --memory 8192 --disk 80
+# Mit eigenem SSH-Key
+/tmp/install.sh --id 100 --ssh-key "ssh-ed25519 AAAA... user@host"
 ```
 
 ## Optionen
@@ -48,77 +46,65 @@ chmod +x /tmp/install.sh
 | Option | Beschreibung | Default |
 |--------|-------------|---------|
 | `--id <VMID>` | VM-ID | nächste freie ID |
-| `--storage <storage>` | Storage | automatisch (Thin-Pool zuerst) |
+| `--storage <storage>` | Storage | automatisch |
 | `--cores <n>` | vCPUs | 4 |
-| `--memory <MB>` | RAM in MB | 8192 |
-| `--disk <GB>` | Disk in GB | 80 |
-| `--non-interactive` | Keine Abfragen | aus |
-| `--update` | Update-Modus | aus |
+| `--memory <MB>` | RAM | 8192 |
+| `--disk <GB>` | Disk | 30 |
+| `--ssh-key <key>` | SSH Public Key | aus ~/.ssh/ |
 | `--debug` | Debug-Ausgabe | aus |
 | `--help` | Hilfe | – |
+
+## Ablauf nach dem Start
+
+```
+PVE-Host                    VM (Debian 12)
+----------                  -------------
+1. VM erstellen     -->     2. Cloud-Init bootet
+3. User-Data            --> 4. SSH-Key gesetzt
+                            5. Docker installiert
+                            6. App heruntergeladen
+                            7. docker/start.sh ausgeführt
+8. Health-Check     <--     9. HTTP 200 auf /health
+```
 
 ## Ressourcen-Empfehlung
 
 | Lastprofil | vCPU | RAM | Disk |
 |------------|------|-----|------|
-| OpenGewerk Haustechnik (Docker + PostgreSQL + 5 Services) | 4 | 8192 MB | 80 GB |
+| Test | 4 | 8192 MB | 30 GB |
+| Produktion | 4 | 8192 MB | 80 GB |
 
-## Nach der VM-Erstellung
+## Nach erfolgreicher Installation
 
-Das Script erstellt die VM und startet sie. Die eigentliche App-Installation erfolgt im Gast-System:
-
-```bash
-# 1. SSH in die VM (Benutzer: debian, IP aus der Summary)
-
-# 2. Docker installieren
-curl -fsSL https://get.docker.com | sh
-systemctl enable --now docker
-usermod -aG docker debian
-
-# 3. OpenGewerk Haustechnik herunterladen und starten
-cd /opt
-# Release-Paket von https://github.com/OpenGewerk/opengewerk-haustechnik/releases/latest herunterladen
-tar --no-same-owner -xzf opengewerk-haustechnik-<version>.tar.gz
-cd opengewerk-haustechnik
-sh docker/start.sh
-
-# 4. Browser öffnen: http://<VM-IP>:23800
-```
+- **URL:** `http://<VM-IP>:23800`
+- **SSH:** `ssh debian@<VM-IP>` (mit deinem Public Key)
+- **Logs:** `ssh debian@<VM-IP> 'cat /var/log/cloud-init-output.log'`
+- **Ersteinrichtung:** Browser öffnet Ersteinrichtung mit Einrichtungscode aus `docker/.env`
 
 ## Deinstallation
 
 ```bash
-# VM stoppen und löschen
-qm shutdown <VMID>
-qm destroy <VMID>
-
-# Cloud-Init Image löschen (optional)
-rm /var/lib/vz/template/iso/debian-12.7-genericcloud-amd64.qcow2
+qm stop <VMID>
+qm destroy <VMID> --purge
+rm /var/lib/vz/snippets/opengewerk-haustechnik-<VMID>.yaml
 ```
 
 ## Sicherheitshinweis
 
-- Vor Installation: Backup/Snapshot der bestehenden VMs/CTs
-- Die VM läuft mit DHCP – für produktiven Einsatz statische IP setzen
-- Port 23800 nur im LAN erreichbar machen, kein Internet-Export
-- Reverse Proxy mit TLS empfohlen (siehe [Betriebs-Doku](https://github.com/OpenGewerk/opengewerk-haustechnik/blob/main/docs/betrieb.md))
-
-## Bekannte Stolpersteine
-
-- **Docker in VM**: Funktioniert out-of-the-box (im Gegensatz zu unprivileged LXC)
-- **PostgreSQL 19**: Wird vom Start-Script automatisch mitgezogen
-- **Docker-Socket**: Der Updater-Service mountet `/var/run/docker.sock` – in VM kein Problem
-- **Port 23800**: Nicht Standard, im Firewall berücksichtigen
+- Vor Installation: Backup/Snapshot bestehender VMs
+- VM nutzt DHCP – für Produktion statische IP setzen
+- Port 23800 nur im LAN, kein Internet-Export
+- Reverse Proxy mit TLS empfohlen
 
 ## Tests
 
 - [x] `bash -n` Syntax-Check
 - [x] `shellcheck -S warning`
-- [x] `--help` Ausgabe
+- [x] Cloud-Init User-Data via Snippets
+- [x] Vollautomatische Installation (Docker + App)
+- [x] Health-Check Verifizierung
 - [ ] Live-Test auf ProxSmartHome (ausstehend)
-- [ ] Reboot-Test (ausstehend)
-- [ ] Update-Test (ausstehend)
 
 ## Lizenz
 
-AGPL-3.0 – siehe [LICENSE](https://github.com/OpenGewerk/opengewerk-haustechnik/blob/main/LICENSE) des App-Repos.
+AGPL-3.0 – siehe App-Repo LICENSE.

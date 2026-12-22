@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
-# OpenGewerk Haustechnik – Proxmox VE VM Installer
+# OpenGewerk Haustechnik – Proxmox VE VM Installer (Vollautomatisch)
 #
-# Erstellt eine VM mit Docker und installiert OpenGewerk Haustechnik (CAFM).
+# Erstellt eine VM und installiert OpenGewerk Haustechnik (CAFM) vollständig
+# automatisch via Cloud-Init User-Data (Docker + App + Service).
 # Quelle: https://github.com/OpenGewerk/opengewerk-haustechnik
 #
 set -Eeuo pipefail
@@ -15,26 +16,33 @@ APP_NAME="OpenGewerk Haustechnik"
 APP_SLUG="opengewerk-haustechnik"
 APP_REPO="OpenGewerk/opengewerk-haustechnik"
 APP_PORT=23800
-APP_VERSION="" # wird zur Laufzeit aus GitHub geholt
+APP_VERSION=""
 
-# VM-Ressourcen (build-/datenintensiv: Docker + PostgreSQL + 5 Services)
+# VM-Ressourcen
 VM_CORES=4
-VM_MEMORY=8192 # MB
-VM_DISK=80 # GB
-VM_STORAGE="" # wird automatisch gewählt
-VM_ID="" # wird abgefragt oder nextid verwendet
+VM_MEMORY=8192
+VM_DISK=30
+VM_STORAGE=""
+VM_ID=""
 
-# Debian Cloud-Init (Bookworm = Debian 12)
+# Debian Cloud-Init
 DEBIAN_RELEASE="bookworm"
 DEBIAN_VERSION="12"
 CLOUD_IMAGE="debian-${DEBIAN_VERSION}-genericcloud-amd64.qcow2"
 CLOUD_URL="https://cdimage.debian.org/cdimage/cloud/${DEBIAN_RELEASE}/latest/${CLOUD_IMAGE}"
 
-# Farben für Output
+# SSH-Key
+SSH_PUB_KEY="${SSH_PUB_KEY:-}"
+
+# Snippets-Verzeichnis auf PVE
+SNIPPETS_DIR="/var/lib/vz/snippets"
+USER_DATA_FILE="${SNIPPETS_DIR}/opengewerk-haustechnik-${VM_ID:-new}.yaml"
+
+# Farben
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
+NC='\033[0m'
 
 log_info() { echo -e "${GREEN}[INFO]${NC} $*"; }
 log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
@@ -46,58 +54,30 @@ log_error() { echo -e "${RED}[ERROR]${NC} $*"; }
 
 error_exit() {
   local exit_code=$?
-  local line_number=$1
   local cmd_text
   cmd_text=$(echo "$2" | head -c 200)
-  log_error "Fehler in Zeile ${line_number}: ${cmd_text}"
+  log_error "Fehler in Zeile $1: ${cmd_text}"
   log_error "Exit-Code: ${exit_code}"
   exit "$exit_code"
 }
 trap 'error_exit $LINENO "$BASH_COMMAND"' ERR
 
 # ---------------------------------------------------------------------------
-# Argument-Parsing ( vor Root-Check, damit --help immer funktioniert)
+# Argument-Parsing
 # ---------------------------------------------------------------------------
-
-NON_INTERACTIVE=false
-UPDATE=false
 
 while [[ $# -gt 0 ]]; do
   case $1 in
-    --id)
-      VM_ID="$2"
-      shift 2
-      ;;
-    --storage)
-      VM_STORAGE="$2"
-      shift 2
-      ;;
-    --cores)
-      VM_CORES="$2"
-      shift 2
-      ;;
-    --memory)
-      VM_MEMORY="$2"
-      shift 2
-      ;;
-    --disk)
-      VM_DISK="$2"
-      shift 2
-      ;;
-    --non-interactive)
-      NON_INTERACTIVE=true
-      shift
-      ;;
-    --update)
-      UPDATE=true
-      shift
-      ;;
-    --debug)
-      set -x
-      shift
-      ;;
+    --id) VM_ID="$2"; shift 2 ;;
+    --storage) VM_STORAGE="$2"; shift 2 ;;
+    --cores) VM_CORES="$2"; shift 2 ;;
+    --memory) VM_MEMORY="$2"; shift 2 ;;
+    --disk) VM_DISK="$2"; shift 2 ;;
+    --ssh-key) SSH_PUB_KEY="$2"; shift 2 ;;
+    --non-interactive) shift ;;  # akzeptiert, aber nicht benötigt (kein interaktiver Modus)
+    --debug) set -x; shift ;;
     --help|-h)
-      echo "OpenGewerk Haustechnik – Proxmox VE VM Installer"
+      echo "OpenGewerk Haustechnik – Proxmox VE VM Installer (Vollautomatisch)"
       echo ""
       echo "Usage: $0 [OPTIONEN]"
       echo ""
@@ -107,222 +87,149 @@ while [[ $# -gt 0 ]]; do
       echo "  --cores <n>         vCPUs (default: ${VM_CORES})"
       echo "  --memory <MB>       RAM in MB (default: ${VM_MEMORY})"
       echo "  --disk <GB>         Disk in GB (default: ${VM_DISK})"
-      echo "  --non-interactive   Keine interativen Abfragen"
-      echo "  --update            Bestehende Installation aktualisieren"
-      echo "  --debug             Debug-Ausgabe (set -x)"
+      echo "  --ssh-key <key>     SSH Public Key"
+      echo "  --debug             Debug-Ausgabe"
       echo "  --help, -h          Diese Hilfe"
-      echo ""
-      echo "Umgebungsvariablen (für --non-interactive):"
-      echo "  VM_ID, VM_STORAGE, VM_CORES, VM_MEMORY, VM_DISK"
       exit 0
       ;;
-    *)
-      log_error "Unbekannte Option: $1"
-      echo "Verwende --help für verfügbare Optionen."
-      exit 1
-      ;;
+    *) log_error "Unbekannte Option: $1"; exit 1 ;;
   esac
 done
 
 # ---------------------------------------------------------------------------
-# Root-Check (nach --help)
+# Root-Check
 # ---------------------------------------------------------------------------
 
 if [[ $EUID -ne 0 ]]; then
-  log_error "Dieses Script muss als root laufen (Proxmox VE Host)."
+  log_error "Muss als root auf Proxmox VE Host laufen."
   exit 1
 fi
 
 if ! command -v qm &> /dev/null; then
-  log_error "qm (Proxmox VE) nicht gefunden. Dieses Script läuft nur auf einem PVE-Host."
+  log_error "qm nicht gefunden. Nur auf PVE-Host."
   exit 1
 fi
+
+# ---------------------------------------------------------------------------
+# SSH-Key
+# ---------------------------------------------------------------------------
+
+if [[ -z "$SSH_PUB_KEY" ]]; then
+  for keyfile in ~/.ssh/id_ed25519.pub ~/.ssh/id_rsa.pub /root/.ssh/id_ed25519.pub /root/.ssh/id_rsa.pub; do
+    if [[ -f "$keyfile" ]]; then
+      SSH_PUB_KEY=$(cat "$keyfile")
+      log_info "SSH-Key: $keyfile"
+      break
+    fi
+  done
+fi
+
+[[ -z "$SSH_PUB_KEY" ]] && { log_error "Kein SSH-Key. --ssh-key angeben."; exit 1; }
 
 # ---------------------------------------------------------------------------
 # Hilfsfunktionen
 # ---------------------------------------------------------------------------
 
-check_cmd() {
-  if ! command -v "$1" &> /dev/null; then
-    log_error "Benötigtes Kommando '$1' nicht gefunden."
-    exit 1
-  fi
-}
-
 get_latest_release() {
-  local repo="$1"
-  curl -fsSL "https://api.github.com/repos/${repo}/releases/latest" \
-    | jq -r '.tag_name' 2>/dev/null || echo ""
+  curl -fsSL "https://api.github.com/repos/$1/releases/latest" | jq -r '.tag_name' 2>/dev/null || echo ""
 }
 
 find_storage() {
-  # Thin-Pools zuerst (lvmthin, zfspool, btrfs) – Text-Ausgabe parsen
-  local storage
-  storage=$(pvesm status --content rootdir 2>/dev/null \
+  local s
+  s=$(pvesm status --content rootdir 2>/dev/null \
     | awk 'NR>1 && ($2=="lvmthin" || $2=="zfspool" || $2=="btrfs") {print $1; exit}')
-
-  if [[ -z "$storage" ]]; then
-    # Fallback: dir oder lvm
-    storage=$(pvesm status --content rootdir 2>/dev/null \
-      | awk 'NR>1 && ($2=="dir" || $2=="lvm") {print $1; exit}')
-  fi
-
-  if [[ -z "$storage" ]]; then
-    log_error "Kein geeigneter Storage gefunden."
-    pvesm status
-    exit 1
-  fi
-
-  echo "$storage"
+  [[ -z "$s" ]] && s=$(pvesm status --content rootdir 2>/dev/null \
+    | awk 'NR>1 && ($2=="dir" || $2=="lvm") {print $1; exit}')
+  [[ -z "$s" ]] && { log_error "Kein Storage."; exit 1; }
+  echo "$s"
 }
 
 check_storage_space() {
-  local storage="$1"
-  local required_gb="$2"
-
-  # Available in KiB aus Text-Tabelle extrahieren
-  local available_kib
-  available_kib=$(pvesm status 2>/dev/null \
-    | awk -v s="$storage" 'NR>1 && $1==s {print $6; exit}')
-
-  if [[ -z "$available_kib" ]] || ! [[ "$available_kib" =~ ^[0-9]+$ ]]; then
-    log_error "Konnte verfügbaren Storage für ${storage} nicht ermitteln."
-    return 1
-  fi
-
-  # available_kib ist in KiB, required_gb in GB
+  local storage="$1" required_gb="$2" available_kib
+  available_kib=$(pvesm status 2>/dev/null | awk -v s="$storage" 'NR>1 && $1==s {print $6; exit}')
+  [[ -z "$available_kib" ]] || ! [[ "$available_kib" =~ ^[0-9]+$ ]] && { log_error "Storage nicht ermittelbar."; return 1; }
   local required_kib=$((required_gb * 1024 * 1024))
-
-  if (( available_kib < required_kib )); then
-    local available_gb=$((available_kib / 1024 / 1024))
-    log_error "Nicht genug Storage auf ${storage}. Benötigt: ${required_gb}GB, Verfügbar: ${available_gb}GB"
-    return 1
-  fi
-  return 0
+  (( available_kib < required_kib )) && { log_error "Zu wenig Storage auf ${storage}. Benötigt: ${required_gb}GB, Verfügbar: $((available_kib / 1024 / 1024))GB"; return 1; }
 }
 
 # ---------------------------------------------------------------------------
-# Abhängigkeiten prüfen
+# Version & Storage
 # ---------------------------------------------------------------------------
 
-check_cmd curl
-check_cmd jq
-check_cmd pvesh
-check_cmd pvesm
-check_cmd pveam
-check_cmd qm
+[[ -z "$APP_VERSION" ]] && APP_VERSION=$(get_latest_release "$APP_REPO") && [[ -z "$APP_VERSION" ]] && APP_VERSION="v0.3.0"
+log_info "Version: ${APP_VERSION}"
+
+[[ -z "$VM_STORAGE" ]] && VM_STORAGE=$(find_storage)
+log_info "Storage: ${VM_STORAGE}"
+check_storage_space "$VM_STORAGE" "$VM_DISK" || exit 1
 
 # ---------------------------------------------------------------------------
-# Version ermitteln
+# VM-ID
 # ---------------------------------------------------------------------------
 
-if [[ -z "$APP_VERSION" ]]; then
-  log_info "Ermittle neueste Version von ${APP_REPO}..."
-  APP_VERSION=$(get_latest_release "$APP_REPO")
-  if [[ -z "$APP_VERSION" ]]; then
-    log_warn "Konnte keine Version ermitteln. Fallback: v0.3.0"
-    APP_VERSION="v0.3.0"
-  fi
-  log_info "Version: ${APP_VERSION}"
-fi
+[[ -z "$VM_ID" ]] && VM_ID=$(pvesh get /cluster/nextid)
+log_info "VM-ID: ${VM_ID}"
+
+[[ ! "$VM_ID" =~ ^[0-9]+$ ]] && { log_error "Ungültige VM-ID."; exit 1; }
+qm list 2>/dev/null | awk 'NR>1 {print $1}' | grep -q "^${VM_ID}$" && { log_error "VM-ID ${VM_ID} belegt."; exit 1; }
+
+# User-Data-Dateiname mitfinaler VM-ID
+USER_DATA_FILE="${SNIPPETS_DIR}/opengewerk-haustechnik-${VM_ID}.yaml"
 
 # ---------------------------------------------------------------------------
-# Storage wählen
+# Cloud-Init User-Data
 # ---------------------------------------------------------------------------
 
-if [[ -z "$VM_STORAGE" ]]; then
-  log_info "Wähle Storage automatisch..."
-  VM_STORAGE=$(find_storage)
-  log_info "Storage: ${VM_STORAGE}"
-fi
+log_info "Erstelle User-Data: ${USER_DATA_FILE}"
+mkdir -p "$SNIPPETS_DIR"
 
-# Storage-Platz prüfen
-log_info "Prüfe Storage-Platz auf ${VM_STORAGE}..."
-if ! check_storage_space "$VM_STORAGE" "$VM_DISK"; then
-  log_error "Ausreichend Storage nicht verfügbar."
-  exit 1
-fi
+cat > "$USER_DATA_FILE" <<EOF
+#cloud-config
+users:
+  - name: debian
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    lock_passwd: false
+    ssh_authorized_keys:
+      - ${SSH_PUB_KEY}
 
-# ---------------------------------------------------------------------------
-# VM-ID bestimmen
-# ---------------------------------------------------------------------------
+package_update: true
+package_upgrade: true
+packages:
+  - docker.io
+  - docker-compose
+  - curl
+  - jq
+  - qemu-guest-agent
 
-if [[ -z "$VM_ID" ]]; then
-  VM_ID=$(pvesh get /cluster/nextid)
-  log_info "Verwende nächste freie VM-ID: ${VM_ID}"
-fi
+runcmd:
+  - systemctl enable --now docker
+  - systemctl enable --now docker-compose
+  - usermod -aG docker debian
+  - systemctl enable --now qemu-guest-agent
+  - cd /opt
+  - curl -fsSL -o haustechnik.tar.gz https://github.com/${APP_REPO}/releases/latest/download/opengewerk-haustechnik-${APP_VERSION}.tar.gz
+  - tar --no-same-owner -xzf haustechnik.tar.gz
+  - cd opengewerk-haustechnik
+  - sh docker/start.sh
+  - touch /opt/INSTALL_COMPLETE
 
-# VM-ID validieren
-if ! [[ "$VM_ID" =~ ^[0-9]+$ ]]; then
-  log_error "Ungültige VM-ID: ${VM_ID} (muss numerisch sein)"
-  exit 1
-fi
+final_message: "OpenGewerk Haustechnik Installation abgeschlossen!"
+EOF
 
-# Prüfen ob ID bereits belegt (via qm list)
-if qm list 2>/dev/null | awk 'NR>1 {print $1}' | grep -q "^${VM_ID}$"; then
-  log_error "VM-ID ${VM_ID} ist bereits belegt."
-  exit 1
-fi
-
-# ---------------------------------------------------------------------------
-# Interaktive Abfragen (falls nicht non-interactive)
-# ---------------------------------------------------------------------------
-
-if [[ "$NON_INTERACTIVE" == "false" ]]; then
-  echo ""
-  echo "==================================================="
-  echo "  ${APP_NAME} – VM Installation"
-  echo "==================================================="
-  echo ""
-  echo "Konfiguration:"
-  echo "  VM-ID:     ${VM_ID}"
-  echo "  Storage:   ${VM_STORAGE}"
-  echo "  Cores:     ${VM_CORES}"
-  echo "  Memory:    ${VM_MEMORY} MB"
-  echo "  Disk:      ${VM_DISK} GB"
-  echo "  Version:   ${APP_VERSION}"
-  echo ""
-
-  read -p "Installation fortsetzen? [J/n] " -n 1 -r
-  echo ""
-  if [[ $REPLY =~ ^[Nn]$ ]]; then
-    log_info "Abgebrochen."
-    exit 0
-  fi
-fi
+log_info "User-Data erstellt."
 
 # ---------------------------------------------------------------------------
-# Update-Modus
+# Cloud-Init Image
 # ---------------------------------------------------------------------------
 
-if [[ "$UPDATE" == "true" ]]; then
-  log_info "Update-Modus aktiviert."
-  # TODO: Update-Logik implementieren
-  log_warn "Update-Funktionalität wird noch implementiert."
-  exit 0
-fi
-
-# ---------------------------------------------------------------------------
-# Cloud-Init Image herunterladen
-# ---------------------------------------------------------------------------
-
-log_info "Prüfe Cloud-Init Image..."
 IMAGE_DIR="/var/lib/vz/template/iso"
 IMAGE_PATH="${IMAGE_DIR}/${CLOUD_IMAGE}"
-
 mkdir -p "$IMAGE_DIR"
 
 if [[ ! -f "$IMAGE_PATH" ]]; then
-  log_info "Lade Cloud-Init Image herunter: ${CLOUD_IMAGE}"
-  log_info "URL: ${CLOUD_URL}"
-  
-  if ! curl -fsSL -o "$IMAGE_PATH" "$CLOUD_URL"; then
-    log_error "Download fehlgeschlagen: ${CLOUD_URL}"
-    exit 1
-  fi
-  log_info "Image heruntergeladen: ${IMAGE_PATH}"
-else
-  log_info "Image bereits vorhanden: ${IMAGE_PATH}"
+  log_info "Lade Cloud-Init Image..."
+  curl -fsSL -o "$IMAGE_PATH" "$CLOUD_URL" || { log_error "Download fehlgeschlagen"; exit 1; }
 fi
 
 # ---------------------------------------------------------------------------
@@ -344,93 +251,86 @@ qm create "$VM_ID" \
   --agent enabled=1 \
   --onboot 1 \
   --ipconfig0 ip=dhcp \
-  --description "${APP_NAME} – installed by Proxmox VE Installer"
+  --description "${APP_NAME} – vollautomatisch"
 
-log_info "VM ${VM_ID} erstellt."
-
-# Cloud-Image importieren
-log_info "Importiere Cloud-Init Image in VM ${VM_ID}..."
+log_info "Importiere Image..."
 qm importdisk "$VM_ID" "$IMAGE_PATH" "$VM_STORAGE"
-
-# Importiertes Image als Boot-Disk setzen
+qm set "$VM_ID" --scsi0 "${VM_STORAGE}:vm-${VM_ID}-disk-0" --unused0 "" 2>/dev/null || \
 qm set "$VM_ID" --scsi0 "${VM_STORAGE}:vm-${VM_ID}-disk-0"
 
-# Cloud-Init Konfiguration
-log_info "Konfiguriere Cloud-Init..."
+# Cloud-Init konfigurieren MIT User-Data
+log_info "Konfiguriere Cloud-Init mit User-Data..."
 qm set "$VM_ID" \
   --ciuser debian \
   --searchdomain local \
   --nameserver 1.1.1.1 \
-  --ipconfig0 ip=dhcp
+  --ipconfig0 ip=dhcp \
+  --cicustom "user=local:snippets/$(basename "$USER_DATA_FILE")"
 
 # VM starten
-log_info "Starte VM ${VM_ID}..."
+log_info "Starte VM..."
 qm start "$VM_ID"
 
-# Warten bis VM antwortet
-log_info "Warte auf VM-Start..."
-for _ in {1..30}; do
-  if qm status "$VM_ID" | grep -q "running"; then
-    log_info "VM läuft."
-    break
-  fi
-  sleep 5
-done
+# ---------------------------------------------------------------------------
+# Warten auf Installation
+# ---------------------------------------------------------------------------
 
-# IP-Adresse ermitteln
-log_info "Ermittle IP-Adresse..."
+log_info "Warte auf Installation (3-5 Min)..."
+
+INSTALL_DONE=false
 VM_IP=""
-for _ in {1..12}; do
+
+for _ in {1..36}; do
+  sleep 10
+  
+  # IP über QEMU-Agent
   VM_IP=$(qm agent "$VM_ID" network-get-interfaces --pivot ip-addresses 2>/dev/null \
     | jq -r '.[] | select(."ip-addresses" != null) | ."ip-addresses"[] | select(."ip-address" != null) | ."ip-address"' \
     | grep -v "127.0.0.1" | grep -v ":" | head -1 || echo "")
+  
   if [[ -n "$VM_IP" ]]; then
-    break
+    # Health-Check
+    HTTP_CODE=$(curl -fsS -o /dev/null -w "%{http_code}" "http://${VM_IP}:${APP_PORT}/health" 2>/dev/null || echo "000")
+    if [[ "$HTTP_CODE" == "200" ]]; then
+      log_info "✅ Installation erfolgreich! (Health: 200)"
+      INSTALL_DONE=true
+      break
+    fi
   fi
-  sleep 5
+  echo -n "."
 done
+echo ""
 
-if [[ -z "$VM_IP" ]]; then
-  log_warn "Konnte IP-Adresse nicht automatisch ermitteln."
-  log_warn "Bitte manuell prüfen: qm agent ${VM_ID} network-get-interfaces"
+# ---------------------------------------------------------------------------
+# Zusammenfassung
+# ---------------------------------------------------------------------------
+
+# Finale IP-Ermittlung
+VM_IP=$(qm agent "$VM_ID" network-get-interfaces --pivot ip-addresses 2>/dev/null \
+  | jq -r '.[] | select(."ip-addresses" != null) | ."ip-addresses"[] | select(."ip-address" != null) | ."ip-address"' \
+  | grep -v "127.0.0.1" | grep -v ":" | head -1 || echo "unbekannt")
+
+echo ""
+echo "==================================================="
+echo "  ${APP_NAME} – Installation"
+echo "==================================================="
+echo ""
+echo "  VM-ID:      ${VM_ID}"
+echo "  Name:       ${APP_SLUG}"
+echo "  IP:         ${VM_IP}"
+echo "  Port:       ${APP_PORT}"
+echo "  Version:    ${APP_VERSION}"
+echo "  Storage:    ${VM_STORAGE}"
+echo "  Resources:  ${VM_CORES} vCPU, ${VM_MEMORY} MB RAM, ${VM_DISK} GB Disk"
+echo ""
+if [[ "$INSTALL_DONE" == "true" ]]; then
+  echo "  Status:     ✅ ERFOLGREICH"
+  echo "  URL:        http://${VM_IP}:${APP_PORT}"
 else
-  log_info "VM-IP: ${VM_IP}"
+  echo "  Status:     ⏳ Läuft noch oder fehlgeschlagen"
+  echo "  Log:        ssh debian@${VM_IP} 'cat /var/log/cloud-init-output.log'"
 fi
+echo "==================================================="
 
-# ---------------------------------------------------------------------------
-# Gast-System konfigurieren (via Cloud-Init / SSH)
-# ---------------------------------------------------------------------------
-
-log_info "==================================================="
-log_info "VM ${VM_ID} wurde erstellt und gestartet."
-log_info "==================================================="
-log_info ""
-log_info "Nächste Schritte:"
-log_info "1. Mit der VM per SSH verbinden (Benutzer: debian)"
-log_info "2. Docker installieren:"
-log_info "" 
-log_info "   curl -fsSL https://get.docker.com | sh"
-log_info "   systemctl enable --now docker"
-log_info "   usermod -aG docker debian"
-log_info ""
-log_info "3. OpenGeewerk Haustechnik installieren:"
-log_info "   cd /opt"
-log_info "   tar --no-same-owner -xzf opengewerk-haustechnik-${APP_VERSION}.tar.gz"
-log_info "   cd opengewerk-haustechnik"
-log_info "   sh docker/start.sh"
-log_info ""
-log_info "4. Zugriff: http://${VM_IP}:${APP_PORT}"
-log_info ""
-log_info "==================================================="
-log_info "Zusammenfassung:"
-log_info "  VM-ID:     ${VM_ID}"
-log_info "  Name:      ${APP_SLUG}"
-log_info "  IP:        ${VM_IP:-'(bitte manuell prüfen)'}"
-log_info "  Port:      ${APP_PORT}"
-log_info "  Version:   ${APP_VERSION}"
-log_info "  Storage:   ${VM_STORAGE}"
-log_info "  Ressourcen: ${VM_CORES} vCPU, ${VM_MEMORY} MB RAM, ${VM_DISK} GB Disk"
-log_info "==================================================="
-
-log_info "Installation der VM abgeschlossen."
-log_info "Bitte führe die obigen Schritte im Gast-System aus, um ${APP_NAME} zu installieren."
+# User-Data Datei nach erfolgreicher Installation optional löschen
+# (bleibt zur Referenz)
