@@ -124,7 +124,10 @@ if [[ -z "$SSH_PUB_KEY" ]]; then
   done
 fi
 
-[[ -z "$SSH_PUB_KEY" ]] && { log_error "Kein SSH-Key. --ssh-key angeben."; exit 1; }
+if [[ -z "$SSH_PUB_KEY" ]]; then
+  log_error "Kein SSH-Key. --ssh-key angeben."
+  exit 1
+fi
 
 # ---------------------------------------------------------------------------
 # Hilfsfunktionen
@@ -138,40 +141,71 @@ find_storage() {
   local s
   s=$(pvesm status --content rootdir 2>/dev/null \
     | awk 'NR>1 && ($2=="lvmthin" || $2=="zfspool" || $2=="btrfs") {print $1; exit}')
-  [[ -z "$s" ]] && s=$(pvesm status --content rootdir 2>/dev/null \
-    | awk 'NR>1 && ($2=="dir" || $2=="lvm") {print $1; exit}')
-  [[ -z "$s" ]] && { log_error "Kein Storage."; exit 1; }
+  if [[ -z "$s" ]]; then
+    s=$(pvesm status --content rootdir 2>/dev/null \
+      | awk 'NR>1 && ($2=="dir" || $2=="lvm") {print $1; exit}')
+  fi
+  if [[ -z "$s" ]]; then
+    log_error "Kein Storage."
+    exit 1
+  fi
   echo "$s"
 }
 
 check_storage_space() {
   local storage="$1" required_gb="$2" available_kib
   available_kib=$(pvesm status 2>/dev/null | awk -v s="$storage" 'NR>1 && $1==s {print $6; exit}')
-  [[ -z "$available_kib" ]] || ! [[ "$available_kib" =~ ^[0-9]+$ ]] && { log_error "Storage nicht ermittelbar."; return 1; }
+  if [[ -z "$available_kib" ]] || ! [[ "$available_kib" =~ ^[0-9]+$ ]]; then
+    log_error "Storage nicht ermittelbar."
+    return 1
+  fi
   local required_kib=$((required_gb * 1024 * 1024))
-  (( available_kib < required_kib )) && { log_error "Zu wenig Storage auf ${storage}. Benötigt: ${required_gb}GB, Verfügbar: $((available_kib / 1024 / 1024))GB"; return 1; }
+  if (( available_kib < required_kib )); then
+    log_error "Zu wenig Storage auf ${storage}. Benötigt: ${required_gb}GB, Verfügbar: $((available_kib / 1024 / 1024))GB"
+    return 1
+  fi
 }
 
 # ---------------------------------------------------------------------------
 # Version & Storage
 # ---------------------------------------------------------------------------
 
-[[ -z "$APP_VERSION" ]] && APP_VERSION=$(get_latest_release "$APP_REPO") && [[ -z "$APP_VERSION" ]] && APP_VERSION="v0.3.0"
+if [[ -z "$APP_VERSION" ]]; then
+  APP_VERSION=$(get_latest_release "$APP_REPO" || echo "")
+  if [[ -z "$APP_VERSION" ]]; then
+    APP_VERSION="v0.3.0"
+    log_warn "API nicht erreichbar, Fallback: ${APP_VERSION}"
+  fi
+fi
 log_info "Version: ${APP_VERSION}"
 
-[[ -z "$VM_STORAGE" ]] && VM_STORAGE=$(find_storage)
+if [[ -z "$VM_STORAGE" ]]; then
+  VM_STORAGE=$(find_storage)
+fi
 log_info "Storage: ${VM_STORAGE}"
-check_storage_space "$VM_STORAGE" "$VM_DISK" || exit 1
+
+if ! check_storage_space "$VM_STORAGE" "$VM_DISK"; then
+  exit 1
+fi
 
 # ---------------------------------------------------------------------------
 # VM-ID
 # ---------------------------------------------------------------------------
 
-[[ -z "$VM_ID" ]] && VM_ID=$(pvesh get /cluster/nextid)
+if [[ -z "$VM_ID" ]]; then
+  VM_ID=$(pvesh get /cluster/nextid)
+fi
 log_info "VM-ID: ${VM_ID}"
 
-[[ ! "$VM_ID" =~ ^[0-9]+$ ]] && { log_error "Ungültige VM-ID."; exit 1; }
-qm list 2>/dev/null | awk 'NR>1 {print $1}' | grep -q "^${VM_ID}$" && { log_error "VM-ID ${VM_ID} belegt."; exit 1; }
+if ! [[ "$VM_ID" =~ ^[0-9]+$ ]]; then
+  log_error "Ungültige VM-ID."
+  exit 1
+fi
+
+if qm list 2>/dev/null | awk 'NR>1 {print $1}' | grep -q "^${VM_ID}$"; then
+  log_error "VM-ID ${VM_ID} belegt."
+  exit 1
+fi
 
 # User-Data-Dateiname mitfinaler VM-ID
 USER_DATA_FILE="${SNIPPETS_DIR}/opengewerk-haustechnik-${VM_ID}.yaml"
