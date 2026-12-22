@@ -228,7 +228,6 @@ users:
       - ${SSH_PUB_KEY}
 
 package_update: true
-package_upgrade: true
 packages:
   - docker.io
   - docker-compose
@@ -309,29 +308,38 @@ qm start "$VM_ID"
 # Warten auf Installation
 # ---------------------------------------------------------------------------
 
-log_info "Warte auf Installation (3-5 Min)..."
+log_info "Warte auf Installation (bis zu 6 Min)..."
 
 INSTALL_DONE=false
 VM_IP=""
+VM_MAC=$(qm config "$VM_ID" | grep net0 | grep -oP 'virtio=\K[A-F0-9:]+' | head -1)
 
-for _ in {1..36}; do
+for i in {1..36}; do
   sleep 10
   
-  # IP über QEMU-Agent
+  # IP über QEMU-Agent (wenn verfügbar)
   VM_IP=$(qm agent "$VM_ID" network-get-interfaces --pivot ip-addresses 2>/dev/null \
     | jq -r '.[] | select(."ip-addresses" != null) | ."ip-addresses"[] | select(."ip-address" != null) | ."ip-address"' \
     | grep -v "127.0.0.1" | grep -v ":" | head -1 || echo "")
+  
+  # Fallback: IP über ARP-Cache
+  if [[ -z "$VM_IP" && -n "$VM_MAC" ]]; then
+    VM_IP=$(ip neigh | grep -i "$VM_MAC" | awk '{print $1}' | head -1 || echo "")
+  fi
   
   if [[ -n "$VM_IP" ]]; then
     # Health-Check
     HTTP_CODE=$(curl -fsS -o /dev/null -w "%{http_code}" "http://${VM_IP}:${APP_PORT}/health" 2>/dev/null || echo "000")
     if [[ "$HTTP_CODE" == "200" ]]; then
-      log_info "✅ Installation erfolgreich! (Health: 200)"
+      log_info "✅ Installation erfolgreich! (Health: 200, IP: ${VM_IP})"
       INSTALL_DONE=true
       break
     fi
   fi
-  echo -n "."
+  
+  if [[ $((i % 6)) -eq 0 ]]; then
+    echo -n "."
+  fi
 done
 echo ""
 
@@ -339,10 +347,16 @@ echo ""
 # Zusammenfassung
 # ---------------------------------------------------------------------------
 
-# Finale IP-Ermittlung
-VM_IP=$(qm agent "$VM_ID" network-get-interfaces --pivot ip-addresses 2>/dev/null \
-  | jq -r '.[] | select(."ip-addresses" != null) | ."ip-addresses"[] | select(."ip-address" != null) | ."ip-address"' \
-  | grep -v "127.0.0.1" | grep -v ":" | head -1 || echo "unbekannt")
+# Finale IP-Ermittlung (Agent oder ARP)
+if [[ -z "$VM_IP" ]]; then
+  VM_IP=$(qm agent "$VM_ID" network-get-interfaces --pivot ip-addresses 2>/dev/null \
+    | jq -r '.[] | select(."ip-addresses" != null) | ."ip-addresses"[] | select(."ip-address" != null) | ."ip-address"' \
+    | grep -v "127.0.0.1" | grep -v ":" | head -1 || echo "")
+fi
+if [[ -z "$VM_IP" && -n "$VM_MAC" ]]; then
+  VM_IP=$(ip neigh | grep -i "$VM_MAC" | awk '{print $1}' | head -1 || echo "")
+fi
+[[ -z "$VM_IP" ]] && VM_IP="unbekannt"
 
 echo ""
 echo "==================================================="
