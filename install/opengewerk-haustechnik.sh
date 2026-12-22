@@ -24,11 +24,11 @@ VM_DISK=80 # GB
 VM_STORAGE="" # wird automatisch gewählt
 VM_ID="" # wird abgefragt oder nextid verwendet
 
-# Debian Cloud-Init
-DEBIAN_RELEASE="12"
-DEBIAN_VERSION="12.7"
+# Debian Cloud-Init (Bookworm = Debian 12)
+DEBIAN_RELEASE="bookworm"
+DEBIAN_VERSION="12"
 CLOUD_IMAGE="debian-${DEBIAN_VERSION}-genericcloud-amd64.qcow2"
-CLOUD_URL="https://cdimage.debian.org/cdimage/cloud/${DEBIAN_RELEASE}.7/amd64/latest/${CLOUD_IMAGE}"
+CLOUD_URL="https://cdimage.debian.org/cdimage/cloud/${DEBIAN_RELEASE}/latest/${CLOUD_IMAGE}"
 
 # Farben für Output
 RED='\033[0;31m'
