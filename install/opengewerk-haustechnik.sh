@@ -271,13 +271,13 @@ fi
 
 log_info "Erstelle VM ${VM_ID}..."
 
+# VM ohne Boot-Disk erstellen (wird durch importdisk gefüllt)
 qm create "$VM_ID" \
   --name "$APP_SLUG" \
   --memory "$VM_MEMORY" \
   --cores "$VM_CORES" \
   --net0 virtio,bridge=vmbr0 \
   --scsihw virtio-scsi-pci \
-  --scsi0 "${VM_STORAGE}:${VM_DISK}" \
   --ide2 "${VM_STORAGE}:cloudinit" \
   --boot order=scsi0 \
   --ostype l26 \
@@ -286,10 +286,29 @@ qm create "$VM_ID" \
   --ipconfig0 ip=dhcp \
   --description "${APP_NAME} – vollautomatisch"
 
-log_info "Importiere Image..."
-qm importdisk "$VM_ID" "$IMAGE_PATH" "$VM_STORAGE"
-qm set "$VM_ID" --scsi0 "${VM_STORAGE}:vm-${VM_ID}-disk-0" --unused0 "" 2>/dev/null || \
-qm set "$VM_ID" --scsi0 "${VM_STORAGE}:vm-${VM_ID}-disk-0"
+log_info "Importiere Cloud-Init Image als Boot-Disk..."
+
+# Importiere und erfasse die erstellte Disk-ID
+IMPORT_OUTPUT=$(qm importdisk "$VM_ID" "$IMAGE_PATH" "$VM_STORAGE" 2>&1)
+echo "$IMPORT_OUTPUT"
+
+# Disk-ID aus der Ausgabe extrahieren (z.B. "vm-123-disk-0")
+IMPORTED_DISK=$(echo "$IMPORT_OUTPUT" | grep -oP "vm-${VM_ID}-disk-\d+" | head -1)
+
+if [[ -z "$IMPORTED_DISK" ]]; then
+  log_error "Konnte importierte Disk-ID nicht ermitteln."
+  echo "$IMPORT_OUTPUT"
+  exit 1
+fi
+
+log_info "Importierte Disk: ${IMPORTED_DISK}"
+
+# Importierte Disk als scsi0 (Boot-Disk) setzen
+qm set "$VM_ID" --scsi0 "${VM_STORAGE}:${IMPORTED_DISK}"
+
+# Zusätzliche Data-Disk für App (30GB)
+log_info "Füge Data-Disk (${VM_DISK}GB) hinzu..."
+qm set "$VM_ID" --scsi1 "${VM_STORAGE}:${VM_DISK}"
 
 # Cloud-Init konfigurieren MIT User-Data
 log_info "Konfiguriere Cloud-Init mit User-Data..."
