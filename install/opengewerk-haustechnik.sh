@@ -56,7 +56,7 @@ error_exit() {
 trap 'error_exit $LINENO "$BASH_COMMAND"' ERR
 
 # ---------------------------------------------------------------------------
-# Argument-Parsing (vor Root-Check, damit --help immer funktioniert)
+# Argument-Parsing ( vor Root-Check, damit --help immer funktioniert)
 # ---------------------------------------------------------------------------
 
 NON_INTERACTIVE=false
@@ -156,15 +156,15 @@ get_latest_release() {
 }
 
 find_storage() {
+  # Thin-Pools zuerst (lvmthin, zfspool, btrfs) – Text-Ausgabe parsen
   local storage
-  storage=$(pvesm status --content rootdir --output-format json \
-    | jq -r '.[] | select(.type=="lvmthin" or .type=="zfspool" or .type=="btrfs") | .storage' \
-    | head -1)
+  storage=$(pvesm status --content rootdir 2>/dev/null \
+    | awk 'NR>1 && ($2=="lvmthin" || $2=="zfspool" || $2=="btrfs") {print $1; exit}')
 
   if [[ -z "$storage" ]]; then
-    storage=$(pvesm status --content rootdir --output-format json \
-      | jq -r '.[] | select(.type=="dir" or .type=="lvm") | .storage' \
-      | head -1)
+    # Fallback: dir oder lvm
+    storage=$(pvesm status --content rootdir 2>/dev/null \
+      | awk 'NR>1 && ($2=="dir" || $2=="lvm") {print $1; exit}')
   fi
 
   if [[ -z "$storage" ]]; then
@@ -180,14 +180,22 @@ check_storage_space() {
   local storage="$1"
   local required_gb="$2"
 
-  local available
-  available=$(pvesm status "$storage" --output-format json \
-    | jq -r '.[0].available' 2>/dev/null || echo "0")
+  # Available in KiB aus Text-Tabelle extrahieren
+  local available_kib
+  available_kib=$(pvesm status 2>/dev/null \
+    | awk -v s="$storage" 'NR>1 && $1==s {print $6; exit}')
 
-  local required_bytes=$((required_gb * 1024 * 1024 * 1024))
+  if [[ -z "$available_kib" ]] || ! [[ "$available_kib" =~ ^[0-9]+$ ]]; then
+    log_error "Konnte verfügbaren Storage für ${storage} nicht ermitteln."
+    return 1
+  fi
 
-  if (( available < required_bytes )); then
-    log_error "Nicht genug Storage auf ${storage}. Benötigt: ${required_gb}GB, Verfügbar: $((available / 1024 / 1024 / 1024))GB"
+  # available_kib ist in KiB, required_gb in GB
+  local required_kib=$((required_gb * 1024 * 1024))
+
+  if (( available_kib < required_kib )); then
+    local available_gb=$((available_kib / 1024 / 1024))
+    log_error "Nicht genug Storage auf ${storage}. Benötigt: ${required_gb}GB, Verfügbar: ${available_gb}GB"
     return 1
   fi
   return 0
@@ -228,6 +236,7 @@ if [[ -z "$VM_STORAGE" ]]; then
   log_info "Storage: ${VM_STORAGE}"
 fi
 
+# Storage-Platz prüfen
 log_info "Prüfe Storage-Platz auf ${VM_STORAGE}..."
 if ! check_storage_space "$VM_STORAGE" "$VM_DISK"; then
   log_error "Ausreichend Storage nicht verfügbar."
@@ -243,19 +252,20 @@ if [[ -z "$VM_ID" ]]; then
   log_info "Verwende nächste freie VM-ID: ${VM_ID}"
 fi
 
+# VM-ID validieren
 if ! [[ "$VM_ID" =~ ^[0-9]+$ ]]; then
   log_error "Ungültige VM-ID: ${VM_ID} (muss numerisch sein)"
   exit 1
 fi
 
-if pvesh get "/cluster/resources" --type vm --output-format json \
-  | jq -e ".[] | select(.vmid==${VM_ID})" &> /dev/null; then
+# Prüfen ob ID bereits belegt (via qm list)
+if qm list 2>/dev/null | awk 'NR>1 {print $1}' | grep -q "^${VM_ID}$"; then
   log_error "VM-ID ${VM_ID} ist bereits belegt."
   exit 1
 fi
 
 # ---------------------------------------------------------------------------
-# Interaktive Abfragen
+# Interaktive Abfragen (falls nicht non-interactive)
 # ---------------------------------------------------------------------------
 
 if [[ "$NON_INTERACTIVE" == "false" ]]; then
@@ -287,6 +297,7 @@ fi
 
 if [[ "$UPDATE" == "true" ]]; then
   log_info "Update-Modus aktiviert."
+  # TODO: Update-Logik implementieren
   log_warn "Update-Funktionalität wird noch implementiert."
   exit 0
 fi
@@ -337,11 +348,14 @@ qm create "$VM_ID" \
 
 log_info "VM ${VM_ID} erstellt."
 
+# Cloud-Image importieren
 log_info "Importiere Cloud-Init Image in VM ${VM_ID}..."
 qm importdisk "$VM_ID" "$IMAGE_PATH" "$VM_STORAGE"
 
+# Importiertes Image als Boot-Disk setzen
 qm set "$VM_ID" --scsi0 "${VM_STORAGE}:vm-${VM_ID}-disk-0"
 
+# Cloud-Init Konfiguration
 log_info "Konfiguriere Cloud-Init..."
 qm set "$VM_ID" \
   --ciuser debian \
@@ -349,9 +363,11 @@ qm set "$VM_ID" \
   --nameserver 1.1.1.1 \
   --ipconfig0 ip=dhcp
 
+# VM starten
 log_info "Starte VM ${VM_ID}..."
 qm start "$VM_ID"
 
+# Warten bis VM antwortet
 log_info "Warte auf VM-Start..."
 for _ in {1..30}; do
   if qm status "$VM_ID" | grep -q "running"; then
@@ -361,6 +377,7 @@ for _ in {1..30}; do
   sleep 5
 done
 
+# IP-Adresse ermitteln
 log_info "Ermittle IP-Adresse..."
 VM_IP=""
 for _ in {1..12}; do
@@ -380,6 +397,10 @@ else
   log_info "VM-IP: ${VM_IP}"
 fi
 
+# ---------------------------------------------------------------------------
+# Gast-System konfigurieren (via Cloud-Init / SSH)
+# ---------------------------------------------------------------------------
+
 log_info "==================================================="
 log_info "VM ${VM_ID} wurde erstellt und gestartet."
 log_info "==================================================="
@@ -392,9 +413,8 @@ log_info "   curl -fsSL https://get.docker.com | sh"
 log_info "   systemctl enable --now docker"
 log_info "   usermod -aG docker debian"
 log_info ""
-log_info "3. OpenGewerk Haustechnik installieren:"
+log_info "3. OpenGeewerk Haustechnik installieren:"
 log_info "   cd /opt"
-log_info "   # Release-Paket von GitHub Releases herunterladen"
 log_info "   tar --no-same-owner -xzf opengewerk-haustechnik-${APP_VERSION}.tar.gz"
 log_info "   cd opengewerk-haustechnik"
 log_info "   sh docker/start.sh"
