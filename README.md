@@ -1,25 +1,42 @@
-# OpenGewerk Haustechnik – Proxmox VE Installer (Vollautomatisch)
+# 🏠 OpenGewerk Haustechnik – Proxmox VE Installer (Vollautomatisch)
 
-Installer für [OpenGewerk Haustechnik](https://github.com/OpenGewerk/opengewerk-haustechnik) – Open-Source-CAFM für technisches Gebäudemanagement – auf Proxmox VE als **VM** mit **vollautomatischer Installation**.
+Installer für [OpenGewerk Haustechnik](https://github.com/OpenGewerk/opengewerk-haustechnik) (AGPL-3.0) – Open-Source-CAFM für technisches Gebäudemanagement – auf **Proxmox VE** als **Debian-VM** mit **vollautomatischer Installation**.
+
+| | |
+|---|---|
+| **VM** | Debian 12 (Genericcloud) + Cloud-Init, 4 vCPU · 8 GB RAM · 30 GB Data-Disk (+ 3 GB System-Disk) |
+| **Dienst** | OpenGewerk Haustechnik (Docker Compose) inkl. PostgreSQL 19, Renderer, ClamAV, Backup, Updater |
+| **Zugriff** | nginx-Reverse-Proxy mit TLS (selbstsigniert) auf Port **443** → `https://<VM-IP>` (App intern nur `127.0.0.1:23800`) |
+| **Einrichtung** | Einrichtungscode wird am Ende ausgegeben (steht in `docker/.env`) |
+| **Modi** | DHCP (Default, mit Auto-Origin-Sync) oder statische IP (`--ip`/`--gw`) |
+
+---
 
 ## Was das Script tut
 
-1. Erstellt eine VM (4 vCPU, 8 GB RAM, 30 GB Disk)
-2. Lädt Debian 12 Cloud-Init Image
-3. Konfiguriert Cloud-Init mit User-Data (SSH-Key + Auto-Install-Script)
-4. Startet die VM
-5. **Installiert automatisch im Gast:**
-   - Docker Engine + Compose
-   - QEMU Guest Agent
-   - OpenGewerk Haustechnik (Release-Paket)
-   - Startet die Anwendung via `docker/start.sh`
-6. Wartet auf Health-Check und berichtet Status
+1. Prüft Host, Argumente, Storage (Content `images`/`snippets`), freie VM-ID und SSH-Key
+2. Ermittelt das neueste Release von `OpenGewerk/opengewerk-haustechnik` (Tag + Tarball + `.sha256`)
+3. Erzeugt Cloud-Init User-Data (Snippet) mit einem Installations-Skript für die VM
+4. Lädt bei Bedarf das Debian-12-Cloud-Image (ca. 350 MB, wird gecacht)
+5. Erstellt die VM, importiert das Image als System-Disk und legt eine Data-Disk (`--disk` GB) für Docker/App-Daten an
+6. Startet die VM und **installiert automatisch im Gast:**
+   - Docker Engine + Compose Plugin aus dem **offiziellen Docker-Repo** (≥ 28.3.3 – von der App gefordert; das Debian-`docker.io` ist zu alt)
+   - OpenGewerk-Haustechnik-Release-Paket, inkl. **SHA-256-Prüfung**
+   - TLS-Zertifikat (selbstsigniert, SAN = VM-IP) + nginx als Reverse Proxy auf Port 443 (inkl. Upload-Grenzen der App bis 50 MB; Port 80 leitet auf HTTPS um)
+   - `docker/start.sh` mit `HAUSTECHNIK_ADDRESS=https://<VM-IP>` → erzeugt `.env` mit allen Secrets und `TRUSTED_ORIGINS` (die App akzeptiert `http://` nur für localhost)
+   - Data-Disk (ext4, `/var/lib/docker`) für Docker-Images, Container-Volumes, App-Daten und Backups; `containerd`-Root wird dorthin umgelenkt
+   - systemd-Service `haustechnik-sync-address.service` (passt `TRUSTED_ORIGINS` + TLS-Zertifikat bei DHCP-IP-Wechsel an)
+7. Wartet auf `/health` = 200 und den Abschluss-Status in der VM (Abbruch bei Fehler mit Log-Auszug)
+8. Gibt URL, **Einrichtungscode**, SSH-Zugang und Deinstallations-Befehl aus
 
-## Voraussetzung
+Bei einem Fehler wird die angelegte VM standardmäßig wieder entfernt (`--keep-vm` behält sie zum Untersuchen).
 
-- Proxmox VE Host (root-Zugang)
-- SSH-Key auf dem Host (`~/.ssh/id_ed25519.pub` oder `--ssh-key`)
-- Ausreichend Storage (mind. 30 GB frei)
+## Voraussetzungen
+
+- Proxmox VE Host (root-Zugang, getestet mit PVE 9.1.1)
+- SSH-Key auf dem Host (`~/.ssh/id_ed25519.pub` o. ä.) oder `--ssh-key`
+- Storage mit mindestens `--disk` GB frei (Standard 30 GB)
+- Internetzugang der VM: `download.docker.com`, `ghcr.io`, `github.com`, `cdimage.debian.org`, `deb.debian.org`
 
 ## Verwendung
 
@@ -32,13 +49,17 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/HatchetMan111/HausTechni
 ### Mit Optionen
 
 ```bash
-# Mit fester VM-ID
 curl -fsSL https://raw.githubusercontent.com/HatchetMan111/HausTechnikServer/main/install/opengewerk-haustechnik.sh -o /tmp/install.sh
 chmod +x /tmp/install.sh
-/tmp/install.sh --id 100 --disk 30
 
-# Mit eigenem SSH-Key
-/tmp/install.sh --id 100 --ssh-key "ssh-ed25519 AAAA... user@host"
+# Eigene VM-ID + Storage
+/tmp/install.sh --id 114 --storage local-lvm
+
+# Statische IP statt DHCP
+/tmp/install.sh --id 114 --ip 10.120.1.50/24 --gw 10.120.1.1
+
+# Bestimmte Version
+/tmp/install.sh --version v0.3.0
 ```
 
 ## Optionen
@@ -46,65 +67,141 @@ chmod +x /tmp/install.sh
 | Option | Beschreibung | Default |
 |--------|-------------|---------|
 | `--id <VMID>` | VM-ID | nächste freie ID |
-| `--storage <storage>` | Storage | automatisch |
-| `--cores <n>` | vCPUs | 4 |
-| `--memory <MB>` | RAM | 8192 |
-| `--disk <GB>` | Disk | 30 |
-| `--ssh-key <key>` | SSH Public Key | aus ~/.ssh/ |
-| `--debug` | Debug-Ausgabe | aus |
-| `--help` | Hilfe | – |
+| `--storage <storage>` | Storage für VM-Disks (Content `images`) | automatisch (bevorzugt `lvmthin`/`zfs`/`btrfs`, mit genug Platz) |
+| `--cores <n>` | vCPUs (1–128) | 4 |
+| `--memory <MB>` | RAM (4096–1048576) | 8192 |
+| `--disk <GB>` | Disk-Größe (20–4096) | 30 |
+| `--ip <CIDR>` | Statische IPv4 der VM (mit `--gw`) | DHCP |
+| `--gw <IP>` | Gateway für `--ip` | – |
+| `--bridge <br>` | Proxmox-Bridge | `vmbr0` |
+| `--ssh-key <key\|datei>` | SSH Public Key oder Pfad zur `.pub` | aus `~/.ssh/` |
+| `--version <tag>` | Release-Tag, z. B. `v0.3.0` | neuestes Release |
+| `--hostname <name>` | VM-Hostname | `opengewerk-haustechnik` |
+| `--keep-vm` | VM bei Fehler nicht löschen | aus |
+| `--debug` | Debug-Ausgabe (`set -x`) | aus |
+| `--help`, `-h` | Hilfe | – |
 
 ## Ablauf nach dem Start
 
 ```
-PVE-Host                    VM (Debian 12)
-----------                  -------------
-1. VM erstellen     -->     2. Cloud-Init bootet
-3. User-Data            --> 4. SSH-Key gesetzt
-                            5. Docker installiert
-                            6. App heruntergeladen
-                            7. docker/start.sh ausgeführt
-8. Health-Check     <--     9. HTTP 200 auf /health
+PVE-Host                         VM (Debian 12)
+----------                       --------------
+1. VM + Cloud-Init erstellen --> 2. Cloud-Init bootet, Debian-Pakete
+3. Cloud-Image importieren   --> 4. Docker CE + Compose Plugin (Docker-Repo)
+5. Disk auf --disk GB           5. Release-Tarball + SHA-256 prüfen
+6. VM starten                 --> 6. TLS-Zertifikat + nginx (Port 443 → 127.0.0.1:23800)
+7. Health-Check https://IP/.. <-- 7. docker/start.sh (Secrets, Migration, App)
+8. Einrichtungscode holen     <-- 8. Setup-Code + Status "ok" in der VM
+```
+
+## Nach erfolgreicher Installation
+
+- **URL:** `https://<VM-IP>` (nginx auf Port 443, kein Port 23800 nötig)
+  - Das TLS-Zertifikat ist selbstsigniert (SAN = VM-IP). Der Browser zeigt beim ersten Öffnen eine Zertifikatswarnung → „Erweitert“ → „Weiter zu …“ (oder Zertifikat `/etc/ssl/opengewerk-haustechnik/haustechnik.crt` in der VM importieren).
+- **Einrichtungscode:** wird in der Zusammenfassung ausgegeben und steht in `docker/.env` unter `SETUP_CODE`:
+  ```bash
+  ssh debian@<VM-IP> 'sudo sed -n "s/^SETUP_CODE=//p" /opt/opengewerk-haustechnik/docker/.env'
+  ```
+- **Ersteinrichtung:** Browser öffnet die Ersteinrichtung → Code eingeben → Betreiber, erstes Konto und zweiten Faktor anlegen
+- **SSH:** `ssh debian@<VM-IP>` (mit deinem Public Key)
+- **Installations-Log:** `ssh debian@<VM-IP> 'sudo cat /var/log/haustechnik-install.log'`
+- **App-Logs:** `ssh debian@<VM-IP> 'cd /opt/opengewerk-haustechnik && sudo docker compose -f docker/compose.yaml logs -f app'`
+
+### Produktion: HTTPS + Domain
+
+Die App lauscht absichtlich nur auf `127.0.0.1:23800` und verlangt in `TRUSTED_ORIGINS` HTTPS (außer `localhost`/`127.0.0.1`). Der Installer setzt deshalb einen HTTPS-Reverse-Proxy (nginx, selbstsigniertes Zertifikat mit IP-SAN) auf Port 443 davor. Für Produktion:
+
+1. DNS auf die VM zeigen lassen und Reverse Proxy mit TLS einrichten – Vorlagen liegen im App-Repo unter `docker/proxy/` (`nginx.conf`/`apache.conf`), z. B. mit certbot.
+2. In `/opt/opengewerk-haustechnik/docker/.env` bei `TRUSTED_ORIGINS` die Domain ergänzen (komma-getrennt):
+   ```
+   TRUSTED_ORIGINS=https://haustechnik.example.de,https://10.120.1.50
+   ```
+3. Container neu erzeugen: `cd /opt/opengewerk-haustechnik && sudo docker compose -f docker/compose.yaml up -d app`
+4. Alternativ statische IP schon bei der Installation setzen (`--ip`/`--gw`) – dann bleibt die Origin stabil.
+
+### IP-Wechsel (DHCP)
+
+Beim Boot prüft `haustechnik-sync-address.service` die aktuelle IPv4 der VM. Hat sie sich geändert, wird `TRUSTED_ORIGINS` in `docker/.env` angepasst und die App neu erzeugt. Manuell testen:
+
+```bash
+ssh debian@<VM-IP> 'sudo systemctl status haustechnik-sync-address.service --no-pager'
 ```
 
 ## Ressourcen-Empfehlung
 
 | Lastprofil | vCPU | RAM | Disk |
 |------------|------|-----|------|
-| Test | 4 | 8192 MB | 30 GB |
+| Test (Standard) | 4 | 8192 MB | 30 GB |
 | Produktion | 4 | 8192 MB | 80 GB |
 
-## Nach erfolgreicher Installation
+Hinweise: Die App hat ein eigenes Limit von 4 GB (`HAUSTECHNIK_MEMORY_LIMIT`), Renderer ca. 340 MB, ClamAV ca. 1 GB. Auf kleineren Maschinen in `docker/.env` `HAUSTECHNIK_MEMORY_LIMIT=2g` und ggf. `SCANNER_REPLICAS=0` setzen. Das Cloud-Image belegt ca. 2 GB, Docker-Images + Daten kommen dazu.
 
-- **URL:** `http://<VM-IP>:23800`
-- **SSH:** `ssh debian@<VM-IP>` (mit deinem Public Key)
-- **Logs:** `ssh debian@<VM-IP> 'cat /var/log/cloud-init-output.log'`
-- **Ersteinrichtung:** Browser öffnet Ersteinrichtung mit Einrichtungscode aus `docker/.env`
+## Fehlerbehebung
+
+| Problem | Ursache / Lösung |
+|---------|------------------|
+| Timeout beim Health-Check | Logs prüfen: `ssh debian@<IP> 'sudo tail -n 100 /var/log/haustechnik-install.log'` und `/var/log/cloud-init-output.log`. Mit `--keep-vm` bleibt die VM zur Diagnose stehen. |
+| VM bootet nicht / Cloud-Init-Fehler | `qm cloudinit dump <ID> user`, `ssh debian@<IP> 'sudo cloud-init status --long'` |
+| Kein SSH-Zugang | Passender Key nötig (`--ssh-key ~/.ssh/id_ed25519.pub`); Debian-User ist `debian`. |
+| `TRUSTED_ORIGINS` falsch (IP gewechselt) | Reboot (Sync-Service erneuert Origin + Zertifikat) oder: `sudo sed -i 's|^TRUSTED_ORIGINS=.*|TRUSTED_ORIGINS=https://<neue-IP>|' /opt/opengewerk-haustechnik/docker/.env && cd /opt/opengewerk-haustechnik && sudo docker compose -f docker/compose.yaml up -d app` (Zertifikat ggf. neu erzeugen) |
+| Einrichtungscode vergessen | `sudo sed -n 's/^SETUP_CODE=//p' /opt/opengewerk-haustechnik/docker/.env` |
+| App-Container startet nicht | `cd /opt/opengewerk-haustechnik && sudo docker compose -f docker/compose.yaml ps && sudo docker compose -f docker/compose.yaml logs app` |
+| Release-Asset nicht gefunden | `--version v0.3.0` explizit setzen (Fallback, falls GitHub-API-Rate-Limit). |
+| Kein Storage mit genug Platz | `--storage <name>` oder `--disk <GB>` angeben; `pvesm status --content images` zeigt freie Kapazität. |
+| Zertifikatswarnung im Browser | Erwartet bei selbstsigniertem Zertifikat: einmal bestätigen oder `/etc/ssl/opengewerk-haustechnik/haustechnik.crt` importieren. |
+| Kein `snippets`-Content aktiv | Wird automatisch auf dem `local`-Dir-Storage aktiviert; falls kein `local` existiert, vorher `pvesm set <dir-storage> --content ...,snippets` setzen. |
+
+## Update der App
+
+Die App bringt einen eigenen Updater-Dienst mit (Bereich der Instanz → „Aktualisierung“). Alternativ von Hand in der VM:
+
+```bash
+cd /opt/opengewerk-haustechnik
+sudo sh docker/start.sh    # lädt geprüfte Images / führt Migrationen aus
+```
 
 ## Deinstallation
 
 ```bash
 qm stop <VMID>
 qm destroy <VMID> --purge
-rm /var/lib/vz/snippets/opengewerk-haustechnik-<VMID>.yaml
+rm -f /var/lib/vz/snippets/opengewerk-haustechnik-<VMID>.yaml
 ```
 
 ## Sicherheitshinweis
 
 - Vor Installation: Backup/Snapshot bestehender VMs
-- VM nutzt DHCP – für Produktion statische IP setzen
-- Port 23800 nur im LAN, kein Internet-Export
-- Reverse Proxy mit TLS empfohlen
+- Das selbstsignierte Zertifikat schützt nur gegen passive Mitleser, nicht gegen aktive Man-in-the-Middle – für Produktion ein echtes Zertifikat (Let's Encrypt) mit Domain davor (siehe oben)
+- Der Einrichtungscode ist nur für die Ersteinrichtung gültig; `.env` ist nur für root/debian lesbar (`0600`)
+- Kein Internet-Export der VM ohne Reverse Proxy/TLS
+- Backup-Ziel der App (`BACKUP_TARGET`) zeigt standardmäßig in ein Docker-Volume; für Produktion auf NAS/externe Sicherung legen (siehe `docker/.env.example` im App-Repo)
 
 ## Tests
 
 - [x] `bash -n` Syntax-Check
-- [x] `shellcheck -S warning`
-- [x] Cloud-Init User-Data via Snippets
-- [x] Vollautomatische Installation (Docker + App)
-- [x] Health-Check Verifizierung
-- [ ] Live-Test auf ProxSmartHome (ausstehend)
+- [x] `shellcheck -S warning` (Host-Skript + eingebettete Gast-Skripte)
+- [x] Cloud-Init-User-Data als YAML validiert, eingebettete Skripte mit `bash -n` geprüft
+- [x] Argument-Validierung (`--disk`, `--ip`, `--help`)
+- [ ] Live-Test auf ProxSmartHome (PVE 9.1.1)
+
+### Live-Test auf ProxSmartHome (2026-12-23)
+
+_(wird nach dem Testlauf ergänzt)_
+
+## Was gegenüber der ersten Version behoben wurde
+
+- **Release-Asset-Name:** Tarball heißt `opengewerk-haustechnik-0.3.0.tar.gz` (ohne `v`) – vorher wurde `...-v0.3.0.tar.gz` geladen → 404.
+- **Docker zu alt:** `docker.io`/`docker-compose` aus Debian 12 (Docker 20.10) erfüllt die App-Anforderung (≥ 28.3.3, Compose ≥ 2.22) nicht; jetzt offizielles Docker-CE-Repo mit `docker-compose-plugin`.
+- **Adresse ohne TTY:** `docker/start.sh` fragt interaktiv nach der Adresse; jetzt wird `HAUSTECHNIK_ADDRESS` gesetzt.
+- **CPU-Modell:** PVE-Default `kvm64` reicht nicht – das App-Image (Alpine/musl, `sharp`) verlangt x86-64-v2 (SSE4.2/POPCNT) und crasht sonst mit „Unsupported CPU: Prebuilt binaries for Linux x64 require v2 microarchitecture“. Die VM bekommt jetzt `--cpu x86-64-v2-AES`.
+- **App nur auf 127.0.0.1 + HTTPS-Pflicht:** Compose veröffentlicht `127.0.0.1:23800`; `setup.sh` lehnt `http://` für LAN-Adressen ab. Jetzt selbstsigniertes TLS-Zertifikat (SAN = IP) + nginx-Reverse-Proxy auf Port 443 (inkl. Upload-Grenzen und `X-Forwarded-For`), Port 80 leitet auf HTTPS um.
+- **`--pivot` in `qm agent`:** ungültige Option (PVE 9 nutzt `qm guest cmd`), IP-Ermittlung funktioniert jetzt per Guest-Agent + ARP-Fallback.
+- **Importdisk-Volume:** Volume-ID wird generisch aus der `qm importdisk`-Ausgabe gelesen (funktioniert für `lvmthin` und `dir`/qcow2).
+- **Data-Disk statt Root-Resize:** `--disk` wird als zweite Disk (scsi1) angelegt, im Gast mit ext4 formatiert und als `/var/lib/docker` gemountet; zusätzlich wird `containerd` (`root = /var/lib/docker/containerd`) auf die Data-Disk umgelenkt, sonst läuft die 3-GB-System-Disk beim Image-Pull voll. Die Disk-Erkennung sucht die leere Nicht-Root-Disk (sda/sdb sind bei virtio-scsi nicht in fester Reihenfolge). Ein Resize der GPT-System-Disk vor dem ersten Boot führte in der Debian-Cloud-Image-Initramfs zu einem Kernel-Panic (`Attempted to kill init`).
+- **Health-Check:** prüft `/health` über den Proxy **und** den Abschluss-Status in der VM; erkennt Fehler früh über `install-status`, zeigt Log-Auszug und räumt bei Fehler auf (`--keep-vm` optional).
+- **Storage-/Snippet-Erkennung:** Filter auf Content `images`, Platzprüfung, automatische Ermittlung/Aktivierung eines `snippets`-Storages.
+- **Weitere Robustheit:** Argument-Validierung, `--version`, `--ip/--gw`, `--bridge`, `--hostname`, SHA-256-Prüfung des Tarballs, Cache für das Cloud-Image, Debian-Pakete + Docker-Installation im Gast, Einrichtungscode in der Zusammenfassung, IP-Wechsel-Sync-Service.
 
 ## Lizenz
 
-AGPL-3.0 – siehe App-Repo LICENSE.
+AGPL-3.0 – siehe App-Repo [LICENSE](https://github.com/OpenGewerk/opengewerk-haustechnik/blob/main/LICENSE). Der Installer selbst dient der Installation dieser Software.
