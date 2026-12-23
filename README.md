@@ -5,7 +5,7 @@ Installer für [OpenGewerk Haustechnik](https://github.com/OpenGewerk/opengewerk
 | | |
 |---|---|
 | **VM** | Debian 12 (Genericcloud) + Cloud-Init, 4 vCPU · 8 GB RAM · 30 GB Data-Disk (+ 3 GB System-Disk) |
-| **Dienst** | OpenGewerk Haustechnik (Docker Compose) inkl. PostgreSQL 19, Renderer, ClamAV, Backup, Updater |
+| **Dienst** | OpenGewerk Haustechnik (Docker Compose) inkl. PostgreSQL 19, Renderer (Chromium), Backup-Schedule, Updater |
 | **Zugriff** | nginx-Reverse-Proxy mit TLS (selbstsigniert) auf Port **443** → `https://<VM-IP>` (App intern nur `127.0.0.1:23800`) |
 | **Einrichtung** | Einrichtungscode wird am Ende ausgegeben (steht in `docker/.env`) |
 | **Modi** | DHCP (Default, mit Auto-Origin-Sync) oder statische IP (`--ip`/`--gw`) |
@@ -134,7 +134,7 @@ ssh debian@<VM-IP> 'sudo systemctl status haustechnik-sync-address.service --no-
 | Test (Standard) | 4 | 8192 MB | 30 GB |
 | Produktion | 4 | 8192 MB | 80 GB |
 
-Hinweise: Die App hat ein eigenes Limit von 4 GB (`HAUSTECHNIK_MEMORY_LIMIT`), Renderer ca. 340 MB, ClamAV ca. 1 GB. Auf kleineren Maschinen in `docker/.env` `HAUSTECHNIK_MEMORY_LIMIT=2g` und ggf. `SCANNER_REPLICAS=0` setzen. Das Cloud-Image belegt ca. 2 GB, Docker-Images + Daten kommen dazu.
+Hinweise: Die App hat ein eigenes Limit von 4 GB (`HAUSTECHNIK_MEMORY_LIMIT` in `docker/.env`), der Renderer ca. 340 MB. Der erste Image-Pull umfasst ca. 1,6 GB Download (entpackt inkl. Chromium ca. 5 GB auf der Data-Disk). Die System-Disk (3 GB Cloud-Image) ist nach der Installation zu ca. 58 % belegt, alles Weitere landet auf der Data-Disk.
 
 ## Fehlerbehebung
 
@@ -182,11 +182,21 @@ rm -f /var/lib/vz/snippets/opengewerk-haustechnik-<VMID>.yaml
 - [x] `shellcheck -S warning` (Host-Skript + eingebettete Gast-Skripte)
 - [x] Cloud-Init-User-Data als YAML validiert, eingebettete Skripte mit `bash -n` geprüft
 - [x] Argument-Validierung (`--disk`, `--ip`, `--help`)
-- [ ] Live-Test auf ProxSmartHome (PVE 9.1.1)
+- [x] Live-Test auf ProxSmartHome (PVE 9.1.1) per GitHub-One-Liner inkl. Reboot-Test
 
 ### Live-Test auf ProxSmartHome (2026-12-23)
 
-_(wird nach dem Testlauf ergänzt)_
+Installiert mit dem dokumentierten One-Liner (Stand Commit `25a0d76`) auf **ProxSmartHome** (PVE 9.1.1):
+
+- **VM:** ID 117, `opengewerk-haustechnik`, 4 vCPU (`x86-64-v2-AES`), 8192 MB RAM, 3 GB System-Disk + 30 GB Data-Disk (`/var/lib/docker`)
+- **Dauer:** 19 Minuten bis Health-Check 200 (Host unter Last, Image-Download ~1,6 GB inkl. Chromium/Renderer)
+- **Ergebnis:** `/health` → `{"status":"bereit","database":true,"version":"0.3.0"}`; `/setup` → `{"needed":true}`; HTTP 80 leitet per 301 auf HTTPS um; Zertifikat mit `SAN IP:10.120.1.157`
+- **Container:** app (healthy), postgres (healthy), renderer, backup-schedule, updater — alle `Up`; Migration `Exited (0)`
+- **Daten-Disk:** `/dev/sdb` (30 GB, ext4) auf `/var/lib/docker` gemountet, `containerd`-Root `/var/lib/docker/containerd`, System-Disk 58 % belegt
+- **Reboot-Test:** VM neu gestartet → `haustechnik-sync-address.service` `success`, nginx/docker aktiv, alle Container wieder healthy, `/health` 200, `/setup` weiterhin `needed:true`, Zertifikat unverändert
+- **Einrichtungscode** wurde in der Zusammenfassung ausgegeben und in `/etc/haustechnik/setup-code` (root, 0600) gespeichert
+
+Der Testlauf hat mehrere echte Blocker gefunden und behoben (siehe unten): Release-Asset-Name mit `v` (404), zu altes Debian-Docker, HTTP-Origin abgelehnt, `--pivot` bei `qm agent`, 3-GB-System-Disk voll (containerd-Root), `kvm64`-CPU vs. `sharp` (x86-64-v2 nötig) und der Kernel-Panic beim Root-Resize vor dem ersten Boot.
 
 ## Was gegenüber der ersten Version behoben wurde
 
