@@ -36,6 +36,7 @@ Bei einem Fehler wird die angelegte VM standardmäßig wieder entfernt (`--keep-
 - Proxmox VE Host (root-Zugang, getestet mit PVE 9.1.1)
 - SSH-Key auf dem Host (`~/.ssh/id_ed25519.pub` o. ä.) oder `--ssh-key`
 - Storage mit Platz für System- und Data-Disk (Standard 20 GB; bei Thin-Pools zählt der tatsächlich belegte Platz, ca. 8–10 GB)
+- Host-RAM: empfohlen ≥ 8 GB für die Standard-VM; auf kleineren Hosts wird der VM-RAM automatisch reduziert (Warnung im Log), explizit per `--memory` steuerbar
 - Internetzugang der VM: `download.docker.com`, `ghcr.io`, `github.com`, `cdimage.debian.org`, `deb.debian.org`
 
 ## Verwendung
@@ -69,7 +70,7 @@ chmod +x /tmp/install.sh
 | `--id <VMID>` | VM-ID | nächste freie ID |
 | `--storage <storage>` | Storage für VM-Disks (Content `images`) | automatisch (bevorzugt `lvmthin`/`zfs`/`btrfs`, mit genug Platz) |
 | `--cores <n>` | vCPUs (1–128) | 4 |
-| `--memory <MB>` | RAM (4096–1048576) | 8192 |
+| `--memory <MB>` | RAM (4096–1048576) | 8192, auf kleinen Hosts automatisch auf Host-RAM − 2 GB begrenzt (min. 4096) |
 | `--disk <GB>` | Data-Disk in GB (20–4096) | 20 |
 | `--ip <CIDR>` | Statische IPv4 der VM (mit `--gw`) | DHCP |
 | `--gw <IP>` | Gateway für `--ip` | – |

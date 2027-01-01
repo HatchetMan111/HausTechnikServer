@@ -37,6 +37,7 @@ VM_BRIDGE="vmbr0"
 STATIC_IP=""
 STATIC_GW=""
 KEEP_ON_ERROR=0
+MEMORY_EXPLICIT=0
 
 # Debian Cloud-Init
 DEBIAN_RELEASE="bookworm"
@@ -218,7 +219,7 @@ while [[ $# -gt 0 ]]; do
     --id)         need_value "$@"; VM_ID=$(clean_arg "$2"); shift 2 ;;
     --storage)    need_value "$@"; VM_STORAGE=$(clean_arg "$2"); shift 2 ;;
     --cores)      need_value "$@"; VM_CORES=$(clean_arg "$2"); shift 2 ;;
-    --memory)     need_value "$@"; VM_MEMORY=$(clean_arg "$2"); shift 2 ;;
+    --memory)     need_value "$@"; VM_MEMORY=$(clean_arg "$2"); MEMORY_EXPLICIT=1; shift 2 ;;
     --disk)       need_value "$@"; VM_DISK=$(clean_arg "$2"); shift 2 ;;
     --ip)         need_value "$@"; STATIC_IP=$(clean_arg "$2"); shift 2 ;;
     --gw)         need_value "$@"; STATIC_GW=$(clean_arg "$2"); shift 2 ;;
@@ -268,6 +269,21 @@ if [[ -n "$TIMEOUT_MIN" ]]; then
   [[ "$TIMEOUT_MIN" =~ ^[0-9]+$ ]] && (( TIMEOUT_MIN >= 5 && TIMEOUT_MIN <= 240 )) \
     || die "--timeout muss zwischen 5 und 240 Minuten liegen."
   WAIT_TIMEOUT=$(( TIMEOUT_MIN * 60 ))
+fi
+
+# Host-RAM prüfen: eine 8-GB-VM auf einem 8-GB-Host treibt den Host in den Swap
+HOST_MEM_MIB=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null || echo 0)
+if [[ "$HOST_MEM_MIB" =~ ^[0-9]+$ ]] && (( HOST_MEM_MIB > 0 )); then
+  if [[ "$MEMORY_EXPLICIT" -eq 0 ]] && (( HOST_MEM_MIB < VM_MEMORY + 2048 )); then
+    auto_mem=$(( ((HOST_MEM_MIB - 2048) / 512) * 512 ))
+    (( auto_mem < 4096 )) && auto_mem=4096
+    if (( auto_mem < VM_MEMORY )); then
+      log_warn "Host hat nur ${HOST_MEM_MIB} MB RAM – VM-RAM wird auf ${auto_mem} MB angepasst (--memory überschreibt das)."
+      VM_MEMORY=$auto_mem
+    fi
+  elif (( VM_MEMORY > HOST_MEM_MIB - 1024 )); then
+    log_warn "VM-RAM ${VM_MEMORY} MB bei nur ${HOST_MEM_MIB} MB Host-RAM – der Host kann stark swappen. Empfehlung: --memory <= $(( ((HOST_MEM_MIB - 2048) / 512) * 512 )) MB."
+  fi
 fi
 if [[ -n "$APP_VERSION" ]]; then
   APP_VERSION="${APP_VERSION#v}"
@@ -424,6 +440,21 @@ resolve_release() {
   [[ "$TIMEOUT_MIN" =~ ^[0-9]+$ ]] && (( TIMEOUT_MIN >= 5 && TIMEOUT_MIN <= 240 )) \
     || die "--timeout muss zwischen 5 und 240 Minuten liegen."
   WAIT_TIMEOUT=$(( TIMEOUT_MIN * 60 ))
+fi
+
+# Host-RAM prüfen: eine 8-GB-VM auf einem 8-GB-Host treibt den Host in den Swap
+HOST_MEM_MIB=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null || echo 0)
+if [[ "$HOST_MEM_MIB" =~ ^[0-9]+$ ]] && (( HOST_MEM_MIB > 0 )); then
+  if [[ "$MEMORY_EXPLICIT" -eq 0 ]] && (( HOST_MEM_MIB < VM_MEMORY + 2048 )); then
+    auto_mem=$(( ((HOST_MEM_MIB - 2048) / 512) * 512 ))
+    (( auto_mem < 4096 )) && auto_mem=4096
+    if (( auto_mem < VM_MEMORY )); then
+      log_warn "Host hat nur ${HOST_MEM_MIB} MB RAM – VM-RAM wird auf ${auto_mem} MB angepasst (--memory überschreibt das)."
+      VM_MEMORY=$auto_mem
+    fi
+  elif (( VM_MEMORY > HOST_MEM_MIB - 1024 )); then
+    log_warn "VM-RAM ${VM_MEMORY} MB bei nur ${HOST_MEM_MIB} MB Host-RAM – der Host kann stark swappen. Empfehlung: --memory <= $(( ((HOST_MEM_MIB - 2048) / 512) * 512 )) MB."
+  fi
 fi
 if [[ -n "$APP_VERSION" ]]; then
     APP_VERSION_TAG="$APP_VERSION"
