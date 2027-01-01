@@ -79,6 +79,7 @@ chmod +x /tmp/install.sh
 | `--version <tag>` | Release-Tag, z. B. `v0.3.0` | neuestes Release |
 | `--hostname <name>` | VM-Hostname | `opengewerk-haustechnik` |
 | `--timeout <min>` | Max. Wartezeit auf die Installation (5–240) | 60 |
+| `--no-renderer` | PDF-Renderer (Chromium, ~4 GB Disk / ~340 MB RAM) deaktivieren – keine PDFs/Drucke | aus |
 | `--keep-vm` | VM bei Fehler nicht löschen | aus |
 | `--status` | Status der VM/App anzeigen (mit `--id` oder per Name) | – |
 | `--update` | Bestehende VM auf das neueste Release aktualisieren | – |

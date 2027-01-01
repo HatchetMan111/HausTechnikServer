@@ -38,6 +38,7 @@ STATIC_IP=""
 STATIC_GW=""
 KEEP_ON_ERROR=0
 MEMORY_EXPLICIT=0
+NO_RENDERER=0
 
 # Debian Cloud-Init
 DEBIAN_RELEASE="bookworm"
@@ -127,6 +128,7 @@ Optionen:
   --version <tag>       Release-Tag, z. B. v0.3.0 (default: neuestes Release)
   --hostname <name>     VM-Hostname (default: ${VM_HOSTNAME})
   --timeout <min>       Max. Wartezeit auf die Installation (default: 60)
+  --no-renderer         PDF-Renderer (Chromium, ~4 GB Disk / 340 MB RAM) deaktivieren
   --keep-vm             VM bei Fehler nicht automatisch löschen
   --status              Status einer Installation anzeigen (mit --id oder per Name)
   --update              Bestehende VM auf das neueste Release aktualisieren
@@ -228,6 +230,7 @@ while [[ $# -gt 0 ]]; do
     --version)    need_value "$@"; APP_VERSION=$(clean_arg "$2"); shift 2 ;;
     --hostname)   need_value "$@"; VM_HOSTNAME=$(clean_arg "$2"); shift 2 ;;
     --timeout)    need_value "$@"; TIMEOUT_MIN=$(clean_arg "$2"); shift 2 ;;
+    --no-renderer) NO_RENDERER=1; shift ;;
     --status)     MODE="status"; shift ;;
     --update)     MODE="update"; shift ;;
     --uninstall)  MODE="uninstall"; shift ;;
@@ -340,11 +343,11 @@ storage_is_thin_type() {
 storage_required_kib() {
   local type="$1" need_gb
   if storage_is_thin_type "$type"; then
-    # Thin-Pools überbuchen: physisch nötig sind System ~2 GB + Images ~5 GB + Daten ~1 GB
-    need_gb=9
+    # Thin-Pools überbuchen: physisch nötig mit Renderer ~9 GB, ohne Renderer ~5 GB
+    if [[ "$NO_RENDERER" -eq 1 ]]; then need_gb=5; else need_gb=9; fi
     (( VM_DISK < need_gb )) && need_gb=$VM_DISK
   else
-    need_gb=$(( VM_DISK + 4 ))
+    if [[ "$NO_RENDERER" -eq 1 ]]; then need_gb=$(( VM_DISK + 2 )); else need_gb=$(( VM_DISK + 4 )); fi
   fi
   printf '%s' $(( need_gb * 1024 * 1024 ))
 }
@@ -942,10 +945,12 @@ _avail_kib=$(storage_available_kib "$VM_STORAGE")
 ok "Storage: ${VM_STORAGE} ($(( _avail_kib / 1024 / 1024 )) GB verfügbar)"
 _stor_type=$(storage_type "$VM_STORAGE")
 if storage_is_thin_type "$_stor_type"; then
-  reserve_kib=$(( _avail_kib - 9 * 1024 * 1024 ))
+  _need_kib=$(storage_required_kib "$_stor_type")
+  reserve_kib=$(( _avail_kib - _need_kib ))
   if (( reserve_kib < 1 * 1024 * 1024 )); then
-    log_warn "Wenig Reserve auf ${VM_STORAGE}: $(( _avail_kib / 1024 / 1024 )) GB frei im Thin-Pool (Installation braucht ca. 8 GB). Läuft, aber für Produktion mehr Platz schaffen."
+    log_warn "Wenig Reserve auf ${VM_STORAGE}: $(( _avail_kib / 1024 / 1024 )) GB frei im Thin-Pool (Installation braucht ca. $(( _need_kib / 1024 / 1024 )) GB). Läuft, aber für Produktion mehr Platz schaffen."
   fi
+  unset _need_kib
 fi
 unset _avail_kib _stor_type reserve_kib
 
@@ -1204,6 +1209,11 @@ systemctl reload nginx 2>/dev/null || systemctl restart nginx
 # 6) App starten (setup.sh erzeugt .env, Secrets und TRUSTED_ORIGINS)
 say "OpenGewerk Haustechnik starten"
 cd /opt/opengewerk-haustechnik
+if [ "${NO_RENDERER:-0}" = "1" ]; then
+  say "Renderer (Chromium) deaktiviert – PDF-Druck nicht verfügbar"
+  APPLICATION_DIRECTORY="$PWD/docker" HAUSTECHNIK_ADDRESS="$ORIGIN" sh upstream/opengewerk/docker/setup.sh
+  sed -i 's|^COMPOSE_PROFILES=.*|COMPOSE_PROFILES=|' docker/.env
+fi
 HAUSTECHNIK_ADDRESS="$ORIGIN" sh docker/start.sh
 
 # 7) Setup-Code für die Ersteinrichtung merken
@@ -1361,6 +1371,7 @@ write_files:
     content: |
       APP_VERSION_TAG="${APP_VERSION_TAG}"
       APP_VERSION_NUM="${APP_VERSION_NUM}"
+      NO_RENDERER="${NO_RENDERER}"
       APP_REPO="${APP_REPO}"
       APP_PORT="${APP_PORT}"
       RELEASE_BASE="${RELEASE_BASE}"
@@ -1560,6 +1571,9 @@ printf '  Logs:              ssh debian@%s '\''sudo cat /var/log/haustechnik-ins
 printf '  Storage:           %s\n' "$VM_STORAGE"
 printf '  Ressourcen:        %s vCPU · %s MB RAM · %s GB Data-Disk + 3 GB System\n' "$VM_CORES" "$VM_MEMORY" "$VM_DISK"
 printf '  Dauer:             %dm %02ds\n' "$((DURATION/60))" "$((DURATION%60))"
+if [[ "$NO_RENDERER" -eq 1 ]]; then
+  printf '  Renderer:          deaktiviert (--no-renderer, keine PDFs/Drucke)\n'
+fi
 printf '  Snippet:           %s\n' "$USER_DATA_FILE"
 printf '%s────────────────────────────────────────────────────────────────%s\n' "$DIM" "$NC"
 printf '  Nächste Schritte:\n'
