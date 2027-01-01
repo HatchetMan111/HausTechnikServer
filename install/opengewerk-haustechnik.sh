@@ -341,7 +341,7 @@ storage_required_kib() {
   local type="$1" need_gb
   if storage_is_thin_type "$type"; then
     # Thin-Pools überbuchen: physisch nötig sind System ~2 GB + Images ~5 GB + Daten ~1 GB
-    need_gb=10
+    need_gb=9
     (( VM_DISK < need_gb )) && need_gb=$VM_DISK
   else
     need_gb=$(( VM_DISK + 4 ))
@@ -942,8 +942,8 @@ _avail_kib=$(storage_available_kib "$VM_STORAGE")
 ok "Storage: ${VM_STORAGE} ($(( _avail_kib / 1024 / 1024 )) GB verfügbar)"
 _stor_type=$(storage_type "$VM_STORAGE")
 if storage_is_thin_type "$_stor_type"; then
-  reserve_kib=$(( _avail_kib - 10 * 1024 * 1024 ))
-  if (( reserve_kib < 2 * 1024 * 1024 )); then
+  reserve_kib=$(( _avail_kib - 9 * 1024 * 1024 ))
+  if (( reserve_kib < 1 * 1024 * 1024 )); then
     log_warn "Wenig Reserve auf ${VM_STORAGE}: $(( _avail_kib / 1024 / 1024 )) GB frei im Thin-Pool (Installation braucht ca. 8 GB). Läuft, aber für Produktion mehr Platz schaffen."
   fi
 fi
