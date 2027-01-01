@@ -275,17 +275,19 @@ if [[ -n "$TIMEOUT_MIN" ]]; then
 fi
 
 # Host-RAM prüfen: eine 8-GB-VM auf einem 8-GB-Host treibt den Host in den Swap
-HOST_MEM_MIB=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null || echo 0)
-if [[ "$HOST_MEM_MIB" =~ ^[0-9]+$ ]] && (( HOST_MEM_MIB > 0 )); then
-  if [[ "$MEMORY_EXPLICIT" -eq 0 ]] && (( HOST_MEM_MIB < VM_MEMORY + 2048 )); then
-    auto_mem=$(( ((HOST_MEM_MIB - 2048) / 512) * 512 ))
-    (( auto_mem < 4096 )) && auto_mem=4096
-    if (( auto_mem < VM_MEMORY )); then
-      log_warn "Host hat nur ${HOST_MEM_MIB} MB RAM – VM-RAM wird auf ${auto_mem} MB angepasst (--memory überschreibt das)."
-      VM_MEMORY=$auto_mem
+if [[ "$MODE" == "install" ]]; then
+  HOST_MEM_MIB=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null || echo 0)
+  if [[ "$HOST_MEM_MIB" =~ ^[0-9]+$ ]] && (( HOST_MEM_MIB > 0 )); then
+    if [[ "$MEMORY_EXPLICIT" -eq 0 ]] && (( HOST_MEM_MIB < VM_MEMORY + 2048 )); then
+      auto_mem=$(( ((HOST_MEM_MIB - 2048) / 512) * 512 ))
+      (( auto_mem < 4096 )) && auto_mem=4096
+      if (( auto_mem < VM_MEMORY )); then
+        log_warn "Host hat nur ${HOST_MEM_MIB} MB RAM – VM-RAM wird auf ${auto_mem} MB angepasst (--memory überschreibt das)."
+        VM_MEMORY=$auto_mem
+      fi
+    elif (( VM_MEMORY > HOST_MEM_MIB - 1024 )); then
+      log_warn "VM-RAM ${VM_MEMORY} MB bei nur ${HOST_MEM_MIB} MB Host-RAM – der Host kann stark swappen. Empfehlung: --memory <= $(( ((HOST_MEM_MIB - 2048) / 512) * 512 )) MB."
     fi
-  elif (( VM_MEMORY > HOST_MEM_MIB - 1024 )); then
-    log_warn "VM-RAM ${VM_MEMORY} MB bei nur ${HOST_MEM_MIB} MB Host-RAM – der Host kann stark swappen. Empfehlung: --memory <= $(( ((HOST_MEM_MIB - 2048) / 512) * 512 )) MB."
   fi
 fi
 if [[ -n "$APP_VERSION" ]]; then
@@ -446,17 +448,19 @@ resolve_release() {
 fi
 
 # Host-RAM prüfen: eine 8-GB-VM auf einem 8-GB-Host treibt den Host in den Swap
-HOST_MEM_MIB=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null || echo 0)
-if [[ "$HOST_MEM_MIB" =~ ^[0-9]+$ ]] && (( HOST_MEM_MIB > 0 )); then
-  if [[ "$MEMORY_EXPLICIT" -eq 0 ]] && (( HOST_MEM_MIB < VM_MEMORY + 2048 )); then
-    auto_mem=$(( ((HOST_MEM_MIB - 2048) / 512) * 512 ))
-    (( auto_mem < 4096 )) && auto_mem=4096
-    if (( auto_mem < VM_MEMORY )); then
-      log_warn "Host hat nur ${HOST_MEM_MIB} MB RAM – VM-RAM wird auf ${auto_mem} MB angepasst (--memory überschreibt das)."
-      VM_MEMORY=$auto_mem
+if [[ "$MODE" == "install" ]]; then
+  HOST_MEM_MIB=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null || echo 0)
+  if [[ "$HOST_MEM_MIB" =~ ^[0-9]+$ ]] && (( HOST_MEM_MIB > 0 )); then
+    if [[ "$MEMORY_EXPLICIT" -eq 0 ]] && (( HOST_MEM_MIB < VM_MEMORY + 2048 )); then
+      auto_mem=$(( ((HOST_MEM_MIB - 2048) / 512) * 512 ))
+      (( auto_mem < 4096 )) && auto_mem=4096
+      if (( auto_mem < VM_MEMORY )); then
+        log_warn "Host hat nur ${HOST_MEM_MIB} MB RAM – VM-RAM wird auf ${auto_mem} MB angepasst (--memory überschreibt das)."
+        VM_MEMORY=$auto_mem
+      fi
+    elif (( VM_MEMORY > HOST_MEM_MIB - 1024 )); then
+      log_warn "VM-RAM ${VM_MEMORY} MB bei nur ${HOST_MEM_MIB} MB Host-RAM – der Host kann stark swappen. Empfehlung: --memory <= $(( ((HOST_MEM_MIB - 2048) / 512) * 512 )) MB."
     fi
-  elif (( VM_MEMORY > HOST_MEM_MIB - 1024 )); then
-    log_warn "VM-RAM ${VM_MEMORY} MB bei nur ${HOST_MEM_MIB} MB Host-RAM – der Host kann stark swappen. Empfehlung: --memory <= $(( ((HOST_MEM_MIB - 2048) / 512) * 512 )) MB."
   fi
 fi
 if [[ -n "$APP_VERSION" ]]; then
