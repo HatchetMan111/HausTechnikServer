@@ -220,8 +220,24 @@ Das Host-Skript erzeugt die Cloud-Init-User-Data aus vier Heredocs (`GUEST_INSTA
 - [x] `bash -n` Syntax-Check
 - [x] `shellcheck -S warning` (Host-Skript + eingebettete Gast-Skripte)
 - [x] Cloud-Init-User-Data als YAML validiert, eingebettete Skripte mit `bash -n` geprüft
-- [x] Argument-Validierung (`--disk`, `--ip`, `--help`)
-- [x] Live-Test auf ProxSmartHome (PVE 9.1.1) per GitHub-One-Liner inkl. Reboot-Test
+- [x] Argument-Validierung (`--disk`, `--ip`, `--help`) + `$0`-Fallback/leading `--`
+- [x] Mock-Harness `tests/harness.sh`: 11/11 lokal; `HARNESS_MOCK_PVE=1` auf PVE-Host 14/14 (Status/Update/Uninstall gegen gemockte `qm`/`pvesm`)
+- [x] Live-Test auf ProxSmartHome (PVE 9.1.1) per GitHub-One-Liner (2026-12-23, 2027-01-01) inkl. Reboot-, Update-, Status- und SIGTERM-Cleanup-Test
+
+### Live-Test auf ProxSmartHome (2027-01-01, Commit `3e67549`/`81c8092`)
+
+Getestet mit dem veröffentlichten One-Liner (wegen der Host-Ressourcen mit `--no-renderer --memory 4096 --timeout 60`; die übrigen Installationsschritte sind identisch):
+
+- **VM:** ID 132, `opengewerk-haustechnik`, 4 vCPU (`x86-64-v2-AES`), 4096 MB RAM, 3 GB System + 20 GB Data-Disk (`/var/lib/docker`, ext4, `/dev/sdb`)
+- **Dauer:** 14m 04s bis Health-Check 200
+- **URL:** https://10.120.1.115 · **Einrichtungscode:** `ZFKC-8H9D` (in `/etc/haustechnik/setup-code` und `docker/.env`); `/setup` → `{"needed":true}`, `/health` → `{"status":"bereit","database":true,"version":"0.3.0"}`, HTTP 80 → 301, Zertifikat `SAN IP:10.120.1.115`
+- **Gast:** `cloud-init status: done`, Zeitzone `Europe/Berlin`, `install-status: ok 2027-01-01T15:48:51+01:00`, nginx/docker aktiv, Container app (healthy), postgres (healthy), backup-schedule, updater (Renderer per `--no-renderer` bewusst aus), `COMPOSE_PROFILES=` in `.env`
+- **Reboot-Test:** `qm reboot 132` → Agent wieder da, `haustechnik-sync-address.service` Ergebnis `success`, Health 200, alle Container wieder healthy, Data-Disk gemountet
+- **Status-Test:** `--status --id 132` per GitHub-One-Liner → VM/Status/IP/Health/Container/offener Einrichtungscode `ZFKC-8H9D` korrekt
+- **Update-Test:** `--update --id 132` per GitHub-One-Liner → 43 s, Exit 0, Health 200, `.env` unverändert (`COMPOSE_PROFILES=`, `TRUSTED_ORIGINS=https://10.120.1.115`, `SETUP_CODE=ZFKC-8H9D`), Container healthy, `update-status: ok`
+- **SIGTERM-Cleanup-Test:** Abgebrochener Lauf räumte VM und Disks automatisch ab (`VM … und ihre Disks wurden entfernt`), Host-Speicher/Thin-Pool sofort frei
+- **Cloud-Image-Prüfung:** Debian veröffentlichte während des Tests eine neue Cloud-Image-Build – die SHA512SUMS-Prüfung erkannte das vorhandene alte Image, lud neu und verifizierte die neue Prüfsumme vor dem Import
+- **Host-Hinweis:** ProxSmartHome war während der Tests stark belegt (7,7 GB RAM, 25+ CTs, Thin-Pool >95 %). Standard-Installation (8 GB RAM, Renderer) lief in zwei Anläufen in Timeout bzw. an die Thin-Pool-Grenze; daraus entstanden `--timeout`, Host-RAM-Auto-Begrenzung, `--no-renderer` und die kalibrierte Platzprüfung (9 GB mit / 5 GB ohne Renderer). Bei freien Ressourcen ist die Standard-Installation 5–15 Minuten schneller.
 
 ### Live-Test auf ProxSmartHome (2026-12-23)
 
@@ -249,7 +265,8 @@ Der Testlauf hat mehrere echte Blocker gefunden und behoben (siehe unten): Relea
 - **Data-Disk statt Root-Resize:** `--disk` wird als zweite Disk (scsi1) angelegt, im Gast mit ext4 formatiert und als `/var/lib/docker` gemountet; zusätzlich wird `containerd` (`root = /var/lib/docker/containerd`) auf die Data-Disk umgelenkt, sonst läuft die 3-GB-System-Disk beim Image-Pull voll. Die Disk-Erkennung sucht die leere Nicht-Root-Disk (sda/sdb sind bei virtio-scsi nicht in fester Reihenfolge). Ein Resize der GPT-System-Disk vor dem ersten Boot führte in der Debian-Cloud-Image-Initramfs zu einem Kernel-Panic (`Attempted to kill init`).
 - **Health-Check:** prüft `/health` über den Proxy **und** den Abschluss-Status in der VM; erkennt Fehler früh über `install-status`, zeigt Log-Auszug und räumt bei Fehler auf (`--keep-vm` optional).
 - **Storage-/Snippet-Erkennung:** Filter auf Content `images`, Platzprüfung, automatische Ermittlung/Aktivierung eines `snippets`-Storages.
-- **Weitere Robustheit:** Argument-Validierung, `--version`, `--ip/--gw`, `--bridge`, `--hostname`, SHA-256-Prüfung des Tarballs, Cache für das Cloud-Image, Debian-Pakete + Docker-Installation im Gast, Einrichtungscode in der Zusammenfassung, IP-Wechsel-Sync-Service.
+- **Weitere Robustheit:** Argument-Validierung, `--version`, `--ip/--gw`, `--bridge`, `--hostname`, SHA-256-Prüfung des Tarballs, Debian-Pakete + Docker-Installation im Gast, Einrichtungscode in der Zusammenfassung, IP-Wechsel-Sync-Service.
+- **Jänner-Härtung (2027-01-01):** `--status`/`--update`/`--uninstall` (`--yes`), `$0`-Fallback + leading `--`, Host-RAM-Auto-Begrenzung (verhindert Swap-Thrashing), `--timeout` (Default 60 Min), `--no-renderer` für kleine Hosts, Thin-Pool-Bedarf 9 GB (5 GB ohne Renderer), SHA512-Prüfung des Cloud-Images (mit Neu-Download bei neuer Debian-Build), Zeitzone `Europe/Berlin`, apt-Lock-Retry, OpenSSL-CNF statt `-addext`, Signal-Cleanup, Sync-Service schreibt `.env` erst nach Zertifikatserneuerung und erhält Domain-Origins, Health-Check prüft JSON-Body und aktualisiert die DHCP-IP.
 
 ## Rechtliches
 
