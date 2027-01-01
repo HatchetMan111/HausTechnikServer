@@ -4,7 +4,7 @@ Installer für [OpenGewerk Haustechnik](https://github.com/OpenGewerk/opengewerk
 
 | | |
 |---|---|
-| **VM** | Debian 12 (Genericcloud) + Cloud-Init, 4 vCPU · 8 GB RAM · 30 GB Data-Disk (+ 3 GB System-Disk) |
+| **VM** | Debian 12 (Genericcloud) + Cloud-Init, 4 vCPU · 8 GB RAM · 20 GB Data-Disk (+ 3 GB System-Disk) |
 | **Dienst** | OpenGewerk Haustechnik (Docker Compose) inkl. PostgreSQL 19, Renderer (Chromium), Backup-Schedule, Updater |
 | **Zugriff** | nginx-Reverse-Proxy mit TLS (selbstsigniert) auf Port **443** → `https://<VM-IP>` (App intern nur `127.0.0.1:23800`) |
 | **Einrichtung** | Einrichtungscode wird am Ende ausgegeben (steht in `docker/.env`) |
@@ -17,7 +17,7 @@ Installer für [OpenGewerk Haustechnik](https://github.com/OpenGewerk/opengewerk
 1. Prüft Host, Argumente, Storage (Content `images`/`snippets`), freie VM-ID und SSH-Key
 2. Ermittelt das neueste Release von `OpenGewerk/opengewerk-haustechnik` (Tag + Tarball + `.sha256`)
 3. Erzeugt Cloud-Init User-Data (Snippet) mit einem Installations-Skript für die VM
-4. Lädt bei Bedarf das Debian-12-Cloud-Image (ca. 350 MB, wird gecacht)
+4. Lädt bei Bedarf das Debian-12-Cloud-Image (ca. 350 MB, wird gecacht) und prüft es gegen die Debian-`SHA512SUMS`
 5. Erstellt die VM, importiert das Image als System-Disk und legt eine Data-Disk (`--disk` GB) für Docker/App-Daten an
 6. Startet die VM und **installiert automatisch im Gast:**
    - Docker Engine + Compose Plugin aus dem **offiziellen Docker-Repo** (≥ 28.3.3 – von der App gefordert; das Debian-`docker.io` ist zu alt)
@@ -35,7 +35,7 @@ Bei einem Fehler wird die angelegte VM standardmäßig wieder entfernt (`--keep-
 
 - Proxmox VE Host (root-Zugang, getestet mit PVE 9.1.1)
 - SSH-Key auf dem Host (`~/.ssh/id_ed25519.pub` o. ä.) oder `--ssh-key`
-- Storage mit mindestens `--disk` GB frei (Standard 30 GB)
+- Storage mit Platz für System- und Data-Disk (Standard 20 GB; bei Thin-Pools zählt der tatsächlich belegte Platz, ca. 8–10 GB)
 - Internetzugang der VM: `download.docker.com`, `ghcr.io`, `github.com`, `cdimage.debian.org`, `deb.debian.org`
 
 ## Verwendung
@@ -43,7 +43,7 @@ Bei einem Fehler wird die angelegte VM standardmäßig wieder entfernt (`--keep-
 ### One-Liner
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/HatchetMan111/HausTechnikServer/main/install/opengewerk-haustechnik.sh)" -- --disk 30
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/HatchetMan111/HausTechnikServer/main/install/opengewerk-haustechnik.sh)"
 ```
 
 ### Mit Optionen
@@ -70,7 +70,7 @@ chmod +x /tmp/install.sh
 | `--storage <storage>` | Storage für VM-Disks (Content `images`) | automatisch (bevorzugt `lvmthin`/`zfs`/`btrfs`, mit genug Platz) |
 | `--cores <n>` | vCPUs (1–128) | 4 |
 | `--memory <MB>` | RAM (4096–1048576) | 8192 |
-| `--disk <GB>` | Disk-Größe (20–4096) | 30 |
+| `--disk <GB>` | Data-Disk in GB (20–4096) | 20 |
 | `--ip <CIDR>` | Statische IPv4 der VM (mit `--gw`) | DHCP |
 | `--gw <IP>` | Gateway für `--ip` | – |
 | `--bridge <br>` | Proxmox-Bridge | `vmbr0` |
@@ -78,6 +78,10 @@ chmod +x /tmp/install.sh
 | `--version <tag>` | Release-Tag, z. B. `v0.3.0` | neuestes Release |
 | `--hostname <name>` | VM-Hostname | `opengewerk-haustechnik` |
 | `--keep-vm` | VM bei Fehler nicht löschen | aus |
+| `--status` | Status der VM/App anzeigen (mit `--id` oder per Name) | – |
+| `--update` | Bestehende VM auf das neueste Release aktualisieren | – |
+| `--uninstall` | VM + Snippet entfernen (fragt nach; mit `--yes` ohne Rückfrage) | – |
+| `--yes`, `-y` | Bestätigung für `--uninstall` | aus |
 | `--debug` | Debug-Ausgabe (`set -x`) | aus |
 | `--help`, `-h` | Hilfe | – |
 
@@ -88,7 +92,7 @@ PVE-Host                         VM (Debian 12)
 ----------                       --------------
 1. VM + Cloud-Init erstellen --> 2. Cloud-Init bootet, Debian-Pakete
 3. Cloud-Image importieren   --> 4. Docker CE + Compose Plugin (Docker-Repo)
-5. Disk auf --disk GB           5. Release-Tarball + SHA-256 prüfen
+5. Data-Disk (--disk GB)        5. Release-Tarball + SHA-256 prüfen
 6. VM starten                 --> 6. TLS-Zertifikat + nginx (Port 443 → 127.0.0.1:23800)
 7. Health-Check https://IP/.. <-- 7. docker/start.sh (Secrets, Migration, App)
 8. Einrichtungscode holen     <-- 8. Setup-Code + Status "ok" in der VM
@@ -131,7 +135,7 @@ ssh debian@<VM-IP> 'sudo systemctl status haustechnik-sync-address.service --no-
 
 | Lastprofil | vCPU | RAM | Disk |
 |------------|------|-----|------|
-| Test (Standard) | 4 | 8192 MB | 30 GB |
+| Test (Standard) | 4 | 8192 MB | 20 GB |
 | Produktion | 4 | 8192 MB | 80 GB |
 
 Hinweise: Die App hat ein eigenes Limit von 4 GB (`HAUSTECHNIK_MEMORY_LIMIT` in `docker/.env`), der Renderer ca. 340 MB. Der erste Image-Pull umfasst ca. 1,6 GB Download (entpackt inkl. Chromium ca. 5 GB auf der Data-Disk). Die System-Disk (3 GB Cloud-Image) ist nach der Installation zu ca. 58 % belegt, alles Weitere landet auf der Data-Disk.
@@ -151,22 +155,54 @@ Hinweise: Die App hat ein eigenes Limit von 4 GB (`HAUSTECHNIK_MEMORY_LIMIT` in 
 | Zertifikatswarnung im Browser | Erwartet bei selbstsigniertem Zertifikat: einmal bestätigen oder `/etc/ssl/opengewerk-haustechnik/haustechnik.crt` importieren. |
 | Kein `snippets`-Content aktiv | Wird automatisch auf dem `local`-Dir-Storage aktiviert; falls kein `local` existiert, vorher `pvesm set <dir-storage> --content ...,snippets` setzen. |
 
-## Update der App
+## Status, Update und Deinstallation (Installer-Modi)
 
-Die App bringt einen eigenen Updater-Dienst mit (Bereich der Instanz → „Aktualisierung“). Alternativ von Hand in der VM:
+Der Installer kennt drei Lebenszyklus-Modi; alle nutzen den veröffentlichten One-Liner:
+
+```bash
+RAW=https://raw.githubusercontent.com/HatchetMan111/HausTechnikServer/main/install/opengewerk-haustechnik.sh
+
+# Status (IP, Health, Einrichtungscode falls offen, Container)
+bash -c "$(curl -fsSL $RAW)" -- --status --id <VMID>
+
+# Update auf das neueste Release (.env/Secrets bleiben erhalten)
+bash -c "$(curl -fsSL $RAW)" -- --update --id <VMID>
+
+# Deinstallation (fragt nach; --yes für nicht-interaktiv)
+bash -c "$(curl -fsSL $RAW)" -- --uninstall --id <VMID> --yes
+```
+
+Ohne `--id` werden `--status`, `--update` und `--uninstall` über den VM-Namen `opengewerk-haustechnik` aufgelöst (eindeutig nötig). `--uninstall` verweigert die Arbeit, wenn die VM-ID auf eine anders benannte VM zeigt.
+
+Die App bringt zusätzlich einen eigenen Updater-Dienst mit (Bereich der Instanz → „Aktualisierung“). Von Hand in der VM:
 
 ```bash
 cd /opt/opengewerk-haustechnik
 sudo sh docker/start.sh    # lädt geprüfte Images / führt Migrationen aus
 ```
 
-## Deinstallation
+## Produktiv nutzen – Schritt für Schritt
 
-```bash
-qm stop <VMID>
-qm destroy <VMID> --purge
-rm -f /var/lib/vz/snippets/opengewerk-haustechnik-<VMID>.yaml
+1. **Vorbereiten:** Snapshot/Backup der bestehenden VMs/CTs anlegen, freien Platz prüfen (`pvesm status --content images`), SSH-Key auf dem Host sicherstellen.
+2. **Installieren:** One-Liner ausführen (siehe oben). Für eine feste Adresse `--id <VMID>` und optional `--ip <CIDR> --gw <GW>` mitgeben.
+3. **Erster Login:** `https://<VM-IP>` öffnen, Zertifikatswarnung bestätigen, Einrichtungscode aus der Zusammenfassung eingeben, Betreiber + erstes Konto + zweiten Faktor anlegen. Der Code wird danach ungültig.
+4. **Netzwerk/HTTPS:** Für Produktion DNS + echtes TLS-Zertifikat (certbot) und Domain in `TRUSTED_ORIGINS` ergänzen (`docker/proxy/`-Vorlagen im App-Repo). Ohne Domain bleibt das selbstsignierte Zertifikat (SAN = IP); bei DHCP-IP-Wechsel aktualisiert `haustechnik-sync-address.service` Origin und Zertifikat.
+5. **Sicherung:** Der Backup-Dienst läuft nächtlich (`BACKUP_KEEP=14`). Für Produktion `BACKUP_TARGET` in `docker/.env` auf NAS/externe Sicherung legen und regelmäßig `restore.sh` testen (siehe `docker/.env.example`/`docs/betrieb.md` im App-Repo).
+6. **Updates:** Über `--update --id <VMID>` oder den eingebauten Updater. Vorher Snapshot/Backup.
+7. **Monitoring/Reboot:** `--status --id <VMID>` zeigt Health und Container; nach Reboot prüft der Sync-Service Origin/Zertifikat. VM hat `onboot: 1`.
+8. **Deinstallation:** `--uninstall --id <VMID>` (entfernt VM und Snippet). Backup-Daten im Docker-Volume der VM werden dabei mit gelöscht.
+9. **Rechtliches:** Vor produktivem Betrieb Impressum/Datenschutz/AVV klären (siehe unten).
+
+## Aufbau & Erweiterung
+
 ```
+install/opengewerk-haustechnik.sh   Host-Installer + eingebettete Gast-Skripte
+tests/harness.sh                    Mock-Harness (Syntax, Lint, CLI, Mock-PVE)
+README.md                           Diese Dokumentation
+LICENSE                             AGPL-3.0
+```
+
+Das Host-Skript erzeugt die Cloud-Init-User-Data aus vier Heredocs (`GUEST_INSTALL_SCRIPT`, `GUEST_SYNC_SCRIPT`, `GUEST_SYNC_UNIT`, `GUEST_UPDATE_SCRIPT`). Änderungen an einem Gast-Skript zuerst dort vornehmen und danach `./tests/harness.sh` laufen lassen; auf einem PVE-Host testet `HARNESS_MOCK_PVE=1 ./tests/harness.sh` die Modi `--status`, `--update` und `--uninstall` gegen gemockte `qm`/`pvesm`-Befehle, ohne echte VMs anzufassen. Erweiterungen (z. B. weitere Optionen) gehören in den Argument-Parser und in `--help`, dazu ein Test in `tests/harness.sh`.
 
 ## Sicherheitshinweis
 
@@ -212,6 +248,13 @@ Der Testlauf hat mehrere echte Blocker gefunden und behoben (siehe unten): Relea
 - **Storage-/Snippet-Erkennung:** Filter auf Content `images`, Platzprüfung, automatische Ermittlung/Aktivierung eines `snippets`-Storages.
 - **Weitere Robustheit:** Argument-Validierung, `--version`, `--ip/--gw`, `--bridge`, `--hostname`, SHA-256-Prüfung des Tarballs, Cache für das Cloud-Image, Debian-Pakete + Docker-Installation im Gast, Einrichtungscode in der Zusammenfassung, IP-Wechsel-Sync-Service.
 
+## Rechtliches
+
+- **Lizenz:** AGPL-3.0 (siehe [LICENSE](LICENSE) und [Upstream-LICENSE](https://github.com/OpenGewerk/opengewerk-haustechnik/blob/main/LICENSE)). Der Installer lädt und startet ausschließlich die unveränderten Upstream-Releases von OpenGewerk Haustechnik.
+- **Drittkomponenten:** Debian 12 Cloud-Image (Debian-Lizenz), Docker Engine/Compose (Apache-2.0), nginx (BSD-2), OpenGewerk Haustechnik-Images (AGPL-3.0), Chromium/browserless-Renderer und PostgreSQL (jeweilige Open-Source-Lizenzen). Der Installer selbst enthält keine Telemetrie, Tracker, Analytics oder externen Fonts/CDNs; geladen werden nur Release-Pakete, Images und Pakete von den offiziellen Quellen (GitHub, ghcr.io, download.docker.com, deb.debian.org, cdimage.debian.org), jeweils über HTTPS und mit Prüfsummen-/Integritätsprüfung.
+- **Datenschutz:** Die Anwendung speichert alle Daten lokal in der VM. Der Installer erzeugt keine personenbezogenen Daten; das selbstsignierte TLS-Zertifikat enthält nur die VM-IP. Für öffentlichen oder gewerblichen Betrieb Impressum, Datenschutzerklärung und ggf. Auftragsverarbeitungsvertrag (AVV) mit dem App-Hersteller/Upstream klären – keine Rechtsberatung.
+- **Haftung:** Installation auf eigene Gefahr; vorher Backup/Snapshot der bestehenden VMs/CTs anlegen. Die Upstream-Software ist eine 0.x-Fassung (v0.3.0) und für den Pilotbetrieb gedacht.
+
 ## Lizenz
 
-AGPL-3.0 – siehe App-Repo [LICENSE](https://github.com/OpenGewerk/opengewerk-haustechnik/blob/main/LICENSE). Der Installer selbst dient der Installation dieser Software.
+AGPL-3.0 – siehe [LICENSE](LICENSE) und App-Repo [LICENSE](https://github.com/OpenGewerk/opengewerk-haustechnik/blob/main/LICENSE). Der Installer selbst dient der Installation dieser Software.

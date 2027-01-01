@@ -24,11 +24,12 @@ APP_REPO="OpenGewerk/opengewerk-haustechnik"
 APP_PORT=23800          # interner Port der App (nur 127.0.0.1)
 APP_VERSION=""          # leer = neuestes GitHub-Release
 APP_FALLBACK_TAG="v0.3.0"
+APP_RAW_URL="https://raw.githubusercontent.com/HatchetMan111/HausTechnikServer/main/install/opengewerk-haustechnik.sh"
 
 # VM-Ressourcen
 VM_CORES=4
 VM_MEMORY=8192
-VM_DISK=30
+VM_DISK=20
 VM_STORAGE=""
 VM_ID=""
 VM_HOSTNAME="opengewerk-haustechnik"
@@ -42,10 +43,17 @@ DEBIAN_RELEASE="bookworm"
 DEBIAN_VERSION="12"
 CLOUD_IMAGE="debian-${DEBIAN_VERSION}-genericcloud-amd64.qcow2"
 CLOUD_URL="https://cdimage.debian.org/cdimage/cloud/${DEBIAN_RELEASE}/latest/${CLOUD_IMAGE}"
-IMAGE_DIR="/var/lib/vz/template/iso"
+CLOUD_SUMS_URL="${CLOUD_URL%/*}/SHA512SUMS"
+IMAGE_DIR="${IMAGE_DIR:-/var/lib/vz/template/iso}"
+STORAGE_CFG="${STORAGE_CFG:-/etc/pve/storage.cfg}"
 
 # SSH-Key
 SSH_PUB_KEY="${SSH_PUB_KEY:-}"
+
+# Modus (Install / Status / Update / Uninstall)
+MODE="install"
+ASSUME_YES=0
+CURRENT_PHASE="Start"
 
 # Laufzeit-Zustand (für Fehlerbehandlung/Cleanup)
 VM_CREATED=0
@@ -54,7 +62,6 @@ CLEANUP_DONE=0
 USER_DATA_FILE=""
 SNIPPET_STORAGE=""
 SNIPPET_CUSTOM=""
-VM_MAC=""
 
 # Wartezeit auf die Installation (Sekunden)
 WAIT_TIMEOUT=2100       # 35 Minuten (Image-Pulls + ClamAV-Start)
@@ -85,6 +92,7 @@ log_error() { printf '%s[ERROR]%s %s\n' "$RED" "$NC" "$*" >&2; }
 
 step() {
   STEP_NO=$((STEP_NO + 1))
+  CURRENT_PHASE="$*"
   printf '\n%s[%d/%d]%s %s%s%s\n' "${BOLD}${CYAN}" "$STEP_NO" "$TOTAL_STEPS" "$NC" "$BOLD" "$*" "$NC"
 }
 
@@ -109,7 +117,7 @@ Optionen:
   --storage <storage>   Storage für VM-Disks (default: automatisch)
   --cores <n>           vCPUs (default: ${VM_CORES})
   --memory <MB>         RAM in MB (default: ${VM_MEMORY})
-  --disk <GB>           Disk-Größe in GB (default: ${VM_DISK})
+  --disk <GB>           Data-Disk in GB (default: ${VM_DISK})
   --ip <CIDR>           Statische IPv4-Adresse der VM, z. B. 10.0.0.50/24
   --gw <IP>             Gateway für --ip, z. B. 10.0.0.1
   --bridge <br>         Proxmox-Bridge (default: ${VM_BRIDGE})
@@ -117,14 +125,21 @@ Optionen:
   --version <tag>       Release-Tag, z. B. v0.3.0 (default: neuestes Release)
   --hostname <name>     VM-Hostname (default: ${VM_HOSTNAME})
   --keep-vm             VM bei Fehler nicht automatisch löschen
+  --status              Status einer Installation anzeigen (mit --id oder per Name)
+  --update              Bestehende VM auf das neueste Release aktualisieren
+  --uninstall           VM + Snippet entfernen (nicht-interaktiv nur mit --yes)
+  --yes, -y             Bestätigung für --uninstall (ohne Rückfrage)
   --debug               Debug-Ausgabe (set -x)
   --help, -h            Diese Hilfe
 
 Beispiele:
-  bash -c "\$(curl -fsSL https://raw.githubusercontent.com/HatchetMan111/HausTechnikServer/main/install/opengewerk-haustechnik.sh)" -- --disk 30
+  bash -c "\$(curl -fsSL ${APP_RAW_URL})" --
 
   ./opengewerk-haustechnik.sh --id 114 --storage local-lvm
   ./opengewerk-haustechnik.sh --id 114 --ip 10.0.0.50/24 --gw 10.0.0.1
+  ./opengewerk-haustechnik.sh --status --id 114
+  ./opengewerk-haustechnik.sh --update --id 114
+  ./opengewerk-haustechnik.sh --uninstall --id 114 --yes
 EOF
 }
 
@@ -158,11 +173,19 @@ on_error() {
   [[ "$CLEANUP_DONE" -eq 1 ]] && exit "$rc"
   CLEANUP_DONE=1
   printf '\n' >&2
-  log_error "Abbruch in Zeile ${line}: ${cmd} (Exit ${rc})"
+  log_error "Abbruch in Phase '${CURRENT_PHASE}', Zeile ${line}: ${cmd} (Exit ${rc})"
   cleanup_on_failure
   exit "$rc"
 }
+on_signal() {
+  printf '\n' >&2
+  log_warn "Abgebrochen durch Signal."
+  CLEANUP_DONE=1
+  cleanup_on_failure
+  exit 130
+}
 trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
+trap 'on_signal' INT TERM
 
 # ---------------------------------------------------------------------------
 # Argument-Parsing
@@ -174,19 +197,37 @@ need_value() {
   fi
 }
 
+# Copy-Paste-Sonderzeichen (typografische Anführungszeichen) aus Werten entfernen
+clean_arg() {
+  printf '%s' "$1" | tr -d '\342\200\234\342\200\235\342\200\230\342\200\231'
+}
+
+# Aufruf wie "bash -c "$(curl ...)" --id 150" (ohne --): $0 ist dann "--id"
+if [[ "${0:-}" == --* ]]; then
+  set -- "$0" "$@"
+fi
+# Führendes "--" nach "bash -c ... -- ..." überspringen
+if [[ "${1:-}" == "--" ]]; then
+  shift
+fi
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --id)         need_value "$@"; VM_ID="$2"; shift 2 ;;
-    --storage)    need_value "$@"; VM_STORAGE="$2"; shift 2 ;;
-    --cores)      need_value "$@"; VM_CORES="$2"; shift 2 ;;
-    --memory)     need_value "$@"; VM_MEMORY="$2"; shift 2 ;;
-    --disk)       need_value "$@"; VM_DISK="$2"; shift 2 ;;
-    --ip)         need_value "$@"; STATIC_IP="$2"; shift 2 ;;
-    --gw)         need_value "$@"; STATIC_GW="$2"; shift 2 ;;
-    --bridge)     need_value "$@"; VM_BRIDGE="$2"; shift 2 ;;
-    --ssh-key)    need_value "$@"; SSH_PUB_KEY="$2"; shift 2 ;;
-    --version)    need_value "$@"; APP_VERSION="$2"; shift 2 ;;
-    --hostname)   need_value "$@"; VM_HOSTNAME="$2"; shift 2 ;;
+    --id)         need_value "$@"; VM_ID=$(clean_arg "$2"); shift 2 ;;
+    --storage)    need_value "$@"; VM_STORAGE=$(clean_arg "$2"); shift 2 ;;
+    --cores)      need_value "$@"; VM_CORES=$(clean_arg "$2"); shift 2 ;;
+    --memory)     need_value "$@"; VM_MEMORY=$(clean_arg "$2"); shift 2 ;;
+    --disk)       need_value "$@"; VM_DISK=$(clean_arg "$2"); shift 2 ;;
+    --ip)         need_value "$@"; STATIC_IP=$(clean_arg "$2"); shift 2 ;;
+    --gw)         need_value "$@"; STATIC_GW=$(clean_arg "$2"); shift 2 ;;
+    --bridge)     need_value "$@"; VM_BRIDGE=$(clean_arg "$2"); shift 2 ;;
+    --ssh-key)    need_value "$@"; SSH_PUB_KEY=$(clean_arg "$2"); shift 2 ;;
+    --version)    need_value "$@"; APP_VERSION=$(clean_arg "$2"); shift 2 ;;
+    --hostname)   need_value "$@"; VM_HOSTNAME=$(clean_arg "$2"); shift 2 ;;
+    --status)     MODE="status"; shift ;;
+    --update)     MODE="update"; shift ;;
+    --uninstall)  MODE="uninstall"; shift ;;
+    --yes|-y)     ASSUME_YES=1; shift ;;
     --keep-vm|--keep-on-error) KEEP_ON_ERROR=1; shift ;;
     --non-interactive) shift ;;   # akzeptiert für Kompatibilität
     --debug)      set -x; shift ;;
@@ -206,7 +247,7 @@ done
   || die "--hostname muss ein gültiger DNS-Name sein (a-z, 0-9, Bindestrich)."
 if [[ -n "$VM_ID" ]]; then
   [[ "$VM_ID" =~ ^[0-9]+$ ]] && (( VM_ID >= 100 && VM_ID <= 999999999 )) \
-    || die "--id muss eine VM-ID zwischen 100 und 999999999 sein."
+    || die "--id muss eine Zahl zwischen 100 und 999999999 sein."
 fi
 if [[ -n "$STATIC_IP" || -n "$STATIC_GW" ]]; then
   [[ -n "$STATIC_IP" && -n "$STATIC_GW" ]] \
@@ -258,13 +299,41 @@ storage_available_kib() {
     | awk -v s="$1" 'NR>1 && $1==s && $3=="active" {print $6; exit}' || true
 }
 
+storage_type() {
+  pvesm status --content images 2>/dev/null \
+    | awk -v s="$1" 'NR>1 && $1==s && $3=="active" {print $2; exit}' || true
+}
+
+storage_is_thin_type() {
+  case "$1" in
+    lvmthin|zfspool|btrfs) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Für Thin-Storages zählt physisch belegter Platz (System ~3 GB + Images ~6 GB),
+# nicht die provisionierte Disk-Größe; dir/lvm brauchen die volle Größe + 4 GB.
+storage_required_kib() {
+  local type="$1" need_gb
+  if storage_is_thin_type "$type"; then
+    # Thin-Pools überbuchen: physisch nötig sind System ~2 GB + Images ~5 GB + Daten ~1 GB
+    need_gb=10
+    (( VM_DISK < need_gb )) && need_gb=$VM_DISK
+  else
+    need_gb=$(( VM_DISK + 4 ))
+  fi
+  printf '%s' $(( need_gb * 1024 * 1024 ))
+}
+
 find_images_storage() {
-  local s avail_kib required_kib
-  required_kib=$(( VM_DISK * 1024 * 1024 ))
+  local s type avail_kib required_kib
   while IFS= read -r s; do
     [[ -n "$s" ]] || continue
+    type=$(storage_type "$s")
     avail_kib=$(storage_available_kib "$s")
-    if [[ "$avail_kib" =~ ^[0-9]+$ ]] && (( avail_kib >= required_kib )); then
+    [[ "$avail_kib" =~ ^[0-9]+$ ]] || continue
+    required_kib=$(storage_required_kib "$type")
+    if (( avail_kib >= required_kib )); then
       printf '%s' "$s"
       return 0
     fi
@@ -285,7 +354,7 @@ storage_path() {
     $1=="dir:" && $2==s { found=1; next }
     found && $1=="path" { print $2; exit }
     found && /^[a-z]+:/ { exit }
-  ' /etc/pve/storage.cfg 2>/dev/null || true
+  ' "$STORAGE_CFG" 2>/dev/null || true
 }
 
 find_snippets_storage() {
@@ -301,11 +370,25 @@ find_snippets_storage() {
   return 1
 }
 
-# Cloud-Image: vorhandene Datei nutzen, sonst herunterladen
+# Cloud-Image: vorhandene Datei prüfen (SHA512SUMS), sonst herunterladen
 ensure_cloud_image() {
-  local path="$1" tmp
+  local path="$1" tmp sums expected actual
+  sums=$(curl -fsSL --retry 3 --max-time 30 "$CLOUD_SUMS_URL" 2>/dev/null || true)
+  expected=""
+  if [[ -n "$sums" ]]; then
+    expected=$(printf '%s\n' "$sums" | awk -v f="$CLOUD_IMAGE" '$2==f {print $1; exit}')
+  fi
   if [[ -s "$path" ]]; then
-    return 0
+    if [[ -z "$expected" ]]; then
+      log_warn "SHA512SUMS nicht abrufbar – nutze vorhandenes Cloud-Image ohne Prüfung."
+      return 0
+    fi
+    actual=$(sha512sum "$path" | awk '{print $1}')
+    if [[ "$actual" == "$expected" ]]; then
+      return 0
+    fi
+    log_warn "Vorhandenes Cloud-Image passt nicht zur aktuellen SHA512SUMS – lade neu ..."
+    rm -f "$path"
   fi
   mkdir -p "$(dirname "$path")"
   tmp="${path}.part"
@@ -313,6 +396,14 @@ ensure_cloud_image() {
   if ! curl -fSL --retry 3 --retry-delay 3 -o "$tmp" "$CLOUD_URL"; then
     rm -f "$tmp"
     die "Download des Cloud-Images fehlgeschlagen: $CLOUD_URL"
+  fi
+  if [[ -n "$expected" ]]; then
+    actual=$(sha512sum "$tmp" | awk '{print $1}')
+    if [[ "$actual" != "$expected" ]]; then
+      rm -f "$tmp"
+      die "SHA512-Prüfsumme des Cloud-Images stimmt nicht (erwartet ${expected:0:16}…, erhalten ${actual:0:16}…)."
+    fi
+    log_info "SHA512 des Cloud-Images geprüft."
   fi
   mv "$tmp" "$path"
 }
@@ -365,34 +456,125 @@ resolve_release() {
 # Gast-Kommunikation (QEMU Guest Agent)
 # ---------------------------------------------------------------------------
 
-# Befehl in der VM ausführen; Ausgabe wird in der VM base64-kodiert, damit
-# JSON-Escapes/Newlines auf dem Host nicht kaputtgehen.
-guest_sh() {
-  local script="$1" raw
-  raw=$(timeout 12 qm guest exec "$VM_ID" -- /bin/sh -c "($script) 2>/dev/null | base64 -w0" 2>/dev/null || true)
+# Befehl in einer VM per Guest-Agent ausführen; Ausgabe wird in der VM
+# base64-kodiert, damit JSON-Escapes/Newlines auf dem Host nicht kaputtgehen.
+guest_sh_for() {
+  local id="$1" script="$2" raw
+  raw=$(timeout 12 qm guest exec "$id" -- /bin/sh -c "($script) 2>/dev/null | base64 -w0" 2>/dev/null || true)
   printf '%s\n' "$raw" \
     | sed -n 's/.*"out-data"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9+/=]*\)".*/\1/p' \
     | head -n 1 | base64 -d 2>/dev/null || true
+}
+
+guest_sh() {
+  guest_sh_for "$VM_ID" "$1"
 }
 
 guest_read_file() {
   guest_sh "cat '$1'"
 }
 
-get_vm_ip() {
-  local ip="" raw=""
-  # PVE 9: "qm guest cmd"; PVE 8: "qm agent" (Alias)
-  raw=$(timeout 10 qm guest cmd "$VM_ID" network-get-interfaces 2>/dev/null \
-    || timeout 10 qm agent "$VM_ID" network-get-interfaces 2>/dev/null || true)
-  ip=$(printf '%s\n' "$raw" \
-    | sed -n 's/.*"ip-address"[[:space:]]*:[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' \
-    | grep -v '^127\.' | head -n 1 || true)
-  if [[ -z "$ip" && -n "$VM_MAC" ]]; then
-    ip=$(ip neigh show 2>/dev/null \
-      | awk -v mac="$VM_MAC" 'tolower($0) ~ tolower(mac) {print $1}' \
-      | grep -E '^[0-9]+(\.[0-9]+){3}$' | head -n 1 || true)
+guest_write_file() {
+  local path="$1" content="$2" mode="${3:-0644}" b64 out
+  b64=$(printf '%s' "$content" | base64 -w0)
+  out=$(guest_sh "printf '%s' '$b64' | base64 -d > '$path' && chmod $mode '$path' && echo WRITTEN")
+  [[ "$out" == *WRITTEN* ]] || die "Konnte '${path}' nicht in die VM schreiben."
+}
+
+vm_mac_for() {
+  qm config "$1" 2>/dev/null | sed -n 's/^net0:.*virtio=\([0-9A-Fa-f:]*\).*/\1/p' | head -n 1 || true
+}
+
+get_vm_ip_for() {
+  local id="$1" ip="" mac
+  ip=$(guest_sh_for "$id" "hostname -I | tr ' ' '\\n' | grep -E '^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$' | grep -v '^127\\.' | head -n 1" | tr -d '\r\n' || true)
+  if [[ -z "$ip" ]]; then
+    mac=$(vm_mac_for "$id")
+    if [[ -n "$mac" ]]; then
+      ip=$(ip neigh show 2>/dev/null \
+        | awk -v mac="$mac" 'tolower($0) ~ tolower(mac) {print $1}' \
+        | grep -E '^[0-9]+(\.[0-9]+){3}$' | head -n 1 || true)
+    fi
   fi
   printf '%s' "$ip"
+}
+
+get_vm_ip() {
+  get_vm_ip_for "$VM_ID"
+}
+
+require_root_qm() {
+  if [[ $EUID -ne 0 ]]; then
+    die "Muss als root auf dem Proxmox-VE-Host laufen (z. B. per sudo)."
+  fi
+  local c
+  for c in qm pvesm curl base64 sha512sum; do
+    if ! command -v "$c" >/dev/null 2>&1; then
+      if [[ "$c" == "curl" || "$c" == "base64" || "$c" == "sha512sum" ]]; then
+        die "${c} fehlt auf dem Host."
+      fi
+      die "${c} nicht gefunden – bitte auf dem Proxmox-VE-Host ausführen."
+    fi
+  done
+}
+
+vm_id_in_use() {
+  local id="$1" ids
+  if [[ -f "/etc/pve/qemu-server/${id}.conf" || -f "/etc/pve/lxc/${id}.conf" ]]; then
+    return 0
+  fi
+  ids=$(qm list 2>/dev/null | awk 'NR>1 {print $1}')
+  if printf '%s\n' "$ids" | grep -qx "$id"; then
+    return 0
+  fi
+  if command -v pct >/dev/null 2>&1; then
+    ids=$(pct list 2>/dev/null | awk 'NR>1 {print $1}')
+    if printf '%s\n' "$ids" | grep -qx "$id"; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+find_vm_by_name() {
+  qm list 2>/dev/null | awk -v n="$1" 'NR>1 && $2==n {print $1}' || true
+}
+
+next_free_vm_id() {
+  local candidate start
+  candidate=$(pvesh get /cluster/nextid 2>/dev/null | tr -d '"[:space:]' || true)
+  [[ "$candidate" =~ ^[0-9]+$ ]] || return 1
+  start=$candidate
+  while (( candidate <= 999999999 )); do
+    if ! vm_id_in_use "$candidate"; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+    candidate=$((candidate + 1))
+    if (( candidate - start > 1000 )); then
+      break
+    fi
+  done
+  return 1
+}
+
+resolve_target_vm() {
+  if [[ -n "$VM_ID" ]]; then
+    if ! qm config "$VM_ID" >/dev/null 2>&1; then
+      die "VM ${VM_ID} nicht gefunden."
+    fi
+    return 0
+  fi
+  local ids count
+  ids=$(find_vm_by_name "$VM_HOSTNAME")
+  count=$(printf '%s\n' "$ids" | grep -c . || true)
+  if [[ "$count" -eq 0 ]]; then
+    die "Keine VM mit Namen '${VM_HOSTNAME}' gefunden. Mit --id angeben."
+  fi
+  if [[ "$count" -gt 1 ]]; then
+    die "Mehrere VMs mit Namen '${VM_HOSTNAME}' (IDs: $(printf '%s' "$ids" | tr '\n' ' ')). Bitte --id angeben."
+  fi
+  VM_ID="$ids"
 }
 
 # ---------------------------------------------------------------------------
@@ -425,19 +607,255 @@ abort_install() {
   exit 1
 }
 
+# ---------------------------------------------------------------------------
+# Lifecycle: Status / Update / Uninstall
+# ---------------------------------------------------------------------------
+
+GUEST_UPDATE_SCRIPT=$(cat <<'GUEST_UPDATE_EOF'
+#!/bin/bash
+# Lädt das Ziel-Release, prüft die Prüfsumme, entpackt über /opt und startet neu.
+set -Eeuo pipefail
+
+LOG=/var/log/haustechnik-update.log
+STATUS=/etc/haustechnik/update-status
+mkdir -p /etc/haustechnik
+exec > >(tee -a "$LOG") 2>&1
+
+say() { printf '\n=== %s ===\n' "$*"; }
+
+on_err() {
+  local rc=$?
+  printf 'failed: %s (Zeile %s, Exit %s)\n' "$1" "$2" "$rc" > "$STATUS" 2>/dev/null || true
+  printf 'FEHLER (Exit %s) in Zeile %s: %s\n' "$rc" "$2" "$1" >&2
+}
+trap 'on_err "$BASH_COMMAND" "$LINENO"' ERR
+
+# shellcheck disable=SC1091
+. /etc/haustechnik/update.conf
+
+say "Update auf ${APP_VERSION_TAG} ($(date -Is))"
+cd /opt
+if [ -n "${SHA_NAME:-}" ]; then rm -f "/tmp/${SHA_NAME}"; fi
+rm -f "/tmp/${TARBALL_NAME}"
+curl -fsSL --retry 3 --retry-delay 3 -o "/tmp/${TARBALL_NAME}" "${RELEASE_BASE}/${TARBALL_NAME}"
+if [ -n "${SHA_NAME:-}" ]; then
+  curl -fsSL --retry 3 --retry-delay 3 -o "/tmp/${SHA_NAME}" "${RELEASE_BASE}/${SHA_NAME}"
+  (cd /tmp && sha256sum -c "${SHA_NAME}")
+fi
+if [ ! -f /opt/opengewerk-haustechnik/docker/.env ]; then
+  echo "docker/.env fehlt in /opt/opengewerk-haustechnik" >&2
+  exit 1
+fi
+# .env (Secrets/Konfiguration) sichern und nach dem Entpacken wiederherstellen
+cp -p /opt/opengewerk-haustechnik/docker/.env /tmp/haustechnik.env.bak
+chmod 600 /tmp/haustechnik.env.bak
+tar --no-same-owner -xzf "/tmp/${TARBALL_NAME}" -C /opt
+cp -p /tmp/haustechnik.env.bak /opt/opengewerk-haustechnik/docker/.env
+rm -f /tmp/haustechnik.env.bak "/tmp/${TARBALL_NAME}"
+if [ -n "${SHA_NAME:-}" ]; then rm -f "/tmp/${SHA_NAME}"; fi
+if [ ! -f /opt/opengewerk-haustechnik/docker/start.sh ]; then
+  echo "start.sh fehlt im Release-Paket" >&2
+  exit 1
+fi
+say "Dienste aktualisieren und neu starten"
+cd /opt/opengewerk-haustechnik
+sh docker/start.sh
+SETUP_CODE=$(sed -n 's/^SETUP_CODE=//p' docker/.env | head -n 1 | tr -d '\r')
+if [ -n "$SETUP_CODE" ]; then
+  printf '%s\n' "$SETUP_CODE" > /etc/haustechnik/setup-code
+  chmod 600 /etc/haustechnik/setup-code
+fi
+printf 'ok %s\n' "$(date -Is)" > "$STATUS"
+say "Update abgeschlossen: ${APP_VERSION_TAG}"
+GUEST_UPDATE_EOF
+)
+
+mode_status() {
+  require_root_qm
+  resolve_target_vm
+  local state name ip url health setup_js trusted setup_code docker_ps
+  state=$(qm status "$VM_ID" 2>/dev/null | awk '{print $2}' || true)
+  name=$(qm config "$VM_ID" 2>/dev/null | sed -n 's/^name:[[:space:]]*//p' | head -n 1 || true)
+  printf '\n%s%s – Status%s\n' "$BOLD" "$APP_NAME" "$NC"
+  printf '  VM:      %s (%s)\n' "$VM_ID" "${name:-?}"
+  printf '  Status:  %s\n' "${state:-unbekannt}"
+  if [[ "$state" != "running" ]]; then
+    printf '  Hinweis: VM ist gestoppt – starten mit: qm start %s\n' "$VM_ID"
+    return 0
+  fi
+  ip=$(get_vm_ip_for "$VM_ID")
+  if [[ -z "$ip" ]]; then
+    printf '  IP:      nicht ermittelbar (Guest-Agent/Netzwerk noch nicht bereit)\n'
+    return 0
+  fi
+  url="https://${ip}"
+  health=$(curl -sk --max-time 8 "${url}/health" 2>/dev/null || true)
+  setup_js=$(curl -sk --max-time 8 "${url}/setup" 2>/dev/null || true)
+  printf '  IP:      %s\n' "$ip"
+  printf '  URL:     %s\n' "$url"
+  printf '  Health:  %s\n' "${health:-nicht erreichbar}"
+  if [[ "$setup_js" == *'"needed":true'* ]]; then
+    setup_code=$(guest_read_file /etc/haustechnik/setup-code | tr -d '\r\n' || true)
+    printf '  Einrichtung: offen (Code: %s)\n' "${setup_code:-siehe docker/.env}"
+  elif [[ "$setup_js" == *'"needed":false'* ]]; then
+    printf '  Einrichtung: abgeschlossen\n'
+  fi
+  trusted=$(guest_sh "sed -n 's/^TRUSTED_ORIGINS=//p' /opt/opengewerk-haustechnik/docker/.env | head -n 1")
+  if [[ -n "$trusted" ]]; then
+    printf '  Origin:  %s\n' "$trusted"
+  fi
+  docker_ps=$(guest_sh "docker ps --format '{{.Names}} {{.Status}}' | sort")
+  if [[ -n "$docker_ps" ]]; then
+    printf '  Container:\n'
+    printf '%s\n' "$docker_ps" | sed 's/^/    /'
+  fi
+}
+
+mode_update() {
+  require_root_qm
+  resolve_target_vm
+  resolve_release
+  local state ready status start_ts now elapsed last_print ip code
+  log_info "Update VM ${VM_ID} auf ${APP_VERSION_TAG} ..."
+
+  state=$(qm status "$VM_ID" 2>/dev/null | awk '{print $2}' || true)
+  if [[ "$state" != "running" ]]; then
+    log_info "VM ist gestoppt – starte VM ..."
+    qm start "$VM_ID" >/dev/null
+  fi
+
+  ready=0
+  for _ in $(seq 1 30); do
+    if [[ "$(guest_sh 'echo ok' | tr -d '\r\n')" == "ok" ]]; then
+      ready=1
+      break
+    fi
+    sleep 5
+  done
+  if [[ "$ready" -ne 1 ]]; then
+    die "Guest-Agent antwortet nicht – Update abgebrochen."
+  fi
+
+  guest_write_file /usr/local/sbin/haustechnik-update.sh "$GUEST_UPDATE_SCRIPT" 0755
+  guest_write_file /etc/haustechnik/update.conf "APP_VERSION_TAG=\"${APP_VERSION_TAG}\"
+APP_VERSION_NUM=\"${APP_VERSION_NUM}\"
+RELEASE_BASE=\"${RELEASE_BASE}\"
+TARBALL_NAME=\"${TARBALL_NAME}\"
+SHA_NAME=\"${SHA_NAME}\"
+" 0644
+
+  guest_sh "rm -f /etc/haustechnik/update-status; nohup setsid /usr/local/sbin/haustechnik-update.sh </dev/null >/dev/null 2>&1 & echo STARTED" >/dev/null
+
+  log_info "Update läuft in der VM (Image-Pulls, Migration, Neustart) ..."
+  start_ts=$(date +%s)
+  last_print=$start_ts
+  while :; do
+    now=$(date +%s)
+    elapsed=$(( now - start_ts ))
+    if (( elapsed >= 1800 )); then
+      log_error "Update-Timeout (30 Minuten)."
+      guest_sh "tail -n 30 /var/log/haustechnik-update.log" | sed 's/^/  | /' >&2 || true
+      exit 1
+    fi
+    status=$(guest_read_file /etc/haustechnik/update-status | head -n 1 | tr -d '\r' || true)
+    if [[ "$status" == ok* ]]; then
+      break
+    fi
+    if [[ "$status" == failed:* ]]; then
+      log_error "Update fehlgeschlagen: ${status#failed: }"
+      guest_sh "tail -n 40 /var/log/haustechnik-update.log" | sed 's/^/  | /' >&2 || true
+      exit 1
+    fi
+    if (( now - last_print >= 15 )); then
+      last_print=$now
+      printf '  %s⏳ %02d:%02d%s  %s\n' "$DIM" "$((elapsed/60))" "$((elapsed%60))" "$NC" "${status:-warte auf Update-Start…}"
+    fi
+    sleep 5
+  done
+
+  ip=$(get_vm_ip_for "$VM_ID")
+  code="000"
+  for _ in $(seq 1 24); do
+    ip=$(get_vm_ip_for "$VM_ID")
+    if [[ -n "$ip" ]]; then
+      code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 "https://${ip}/health" 2>/dev/null || true)
+      if [[ "$code" == "200" ]]; then
+        break
+      fi
+    fi
+    sleep 5
+  done
+  if [[ "$code" != "200" ]]; then
+    die "Update lief durch, aber Health-Check antwortet mit ${code:-000}."
+  fi
+  SETUP_CODE=$(guest_read_file /etc/haustechnik/setup-code | tr -d '\r\n' || true)
+  elapsed=$(( $(date +%s) - start_ts ))
+  printf '\n'
+  printf '%s════════════════════════════════════════════════════════════════%s\n' "$GREEN" "$NC"
+  printf '  %s✅ %s – Update erfolgreich%s\n' "$BOLD" "$APP_NAME" "$NC"
+  printf '%s════════════════════════════════════════════════════════════════%s\n' "$GREEN" "$NC"
+  printf '  VM-ID:     %s\n' "$VM_ID"
+  printf '  IP:        %s\n' "$ip"
+  printf '  URL:       https://%s\n' "$ip"
+  printf '  Version:   %s\n' "$APP_VERSION_TAG"
+  if [[ -n "$SETUP_CODE" ]]; then
+    printf '  Einrichtungscode (falls Ersteinrichtung offen): %s\n' "$SETUP_CODE"
+  fi
+  printf '  Dauer:     %dm %02ds\n' "$((elapsed/60))" "$((elapsed%60))"
+  printf '%s════════════════════════════════════════════════════════════════%s\n' "$GREEN" "$NC"
+  printf '\n'
+}
+
+mode_uninstall() {
+  require_root_qm
+  resolve_target_vm
+  local name answer state path file
+  name=$(qm config "$VM_ID" 2>/dev/null | sed -n 's/^name:[[:space:]]*//p' | head -n 1 || true)
+  if [[ "$name" != "$VM_HOSTNAME" ]]; then
+    die "VM ${VM_ID} heißt '${name:-?}', nicht '${VM_HOSTNAME}' – Abbruch (falsche VM?)."
+  fi
+  if [[ "$ASSUME_YES" -ne 1 ]]; then
+    if [[ -t 0 ]]; then
+      printf 'VM %s (%s) und Snippet wirklich stoppen und löschen? [y/N] ' "$VM_ID" "$name"
+      read -r answer || answer=""
+      if [[ ! "$answer" =~ ^[jJyY]$ ]]; then
+        log_info "Abgebrochen – nichts gelöscht."
+        exit 0
+      fi
+    else
+      die "Nicht-interaktiv: --uninstall erfordert --yes."
+    fi
+  fi
+  state=$(qm status "$VM_ID" 2>/dev/null | awk '{print $2}' || true)
+  if [[ "$state" == "running" ]]; then
+    log_info "Stoppe VM ${VM_ID} ..."
+    qm stop "$VM_ID" --timeout 20 >/dev/null 2>&1 || true
+  fi
+  log_info "Lösche VM ${VM_ID} ..."
+  qm destroy "$VM_ID" --purge >/dev/null 2>&1 || die "VM ${VM_ID} konnte nicht gelöscht werden."
+  while IFS= read -r path; do
+    [[ -n "$path" ]] || continue
+    file="${path}/snippets/${APP_SLUG}-${VM_ID}.yaml"
+    if [[ -f "$file" ]]; then rm -f "$file" && log_info "Snippet entfernt: ${file}"; fi
+  done < <(pvesm status --content snippets 2>/dev/null | awk 'NR>1 && $3=="active" {print $1};' | while read -r st; do storage_path "$st"; done)
+  file="/var/lib/vz/snippets/${APP_SLUG}-${VM_ID}.yaml"
+  if [[ -f "$file" ]]; then rm -f "$file" && log_info "Snippet entfernt: ${file}"; fi
+  ok "VM ${VM_ID} (${name}) wurde entfernt."
+}
+
+case "$MODE" in
+  status)    mode_status; exit 0 ;;
+  update)    mode_update; exit 0 ;;
+  uninstall) mode_uninstall; exit 0 ;;
+esac
+
 # ===========================================================================
 # Schritt 1: Voraussetzungen prüfen
 # ===========================================================================
 
 step "Voraussetzungen prüfen"
 
-if [[ $EUID -ne 0 ]]; then
-  die "Muss als root auf dem Proxmox-VE-Host laufen (z. B. per sudo)."
-fi
-command -v qm >/dev/null 2>&1 || die "qm nicht gefunden – bitte auf dem Proxmox-VE-Host ausführen."
-command -v pvesm >/dev/null 2>&1 || die "pvesm nicht gefunden – bitte auf dem Proxmox-VE-Host ausführen."
-command -v curl >/dev/null 2>&1 || die "curl fehlt auf dem Host."
-command -v base64 >/dev/null 2>&1 || die "base64 fehlt auf dem Host."
+require_root_qm
 
 if ! ip link show "$VM_BRIDGE" >/dev/null 2>&1; then
   die "Bridge '${VM_BRIDGE}' existiert nicht (vorhanden: $(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep -E '^vmbr|^en|^eth' | tr '\n' ' '))."
@@ -468,13 +886,24 @@ else
   if ! pvesm status --content images 2>/dev/null | awk -v s="$VM_STORAGE" 'NR>1 && $1==s && $3=="active" {found=1} END {exit !found}'; then
     die "Storage '${VM_STORAGE}' ist nicht aktiv oder unterstützt kein Content 'images'."
   fi
+  _stor_type=$(storage_type "$VM_STORAGE")
   avail_kib=$(storage_available_kib "$VM_STORAGE")
-  required_kib=$(( VM_DISK * 1024 * 1024 ))
+  required_kib=$(storage_required_kib "$_stor_type")
   if ! [[ "$avail_kib" =~ ^[0-9]+$ ]] || (( avail_kib < required_kib )); then
-    die "Zu wenig Platz auf '${VM_STORAGE}': benötigt ${VM_DISK} GB, verfügbar $(( ${avail_kib:-0} / 1024 / 1024 )) GB."
+    die "Zu wenig Platz auf '${VM_STORAGE}' (${_stor_type}): benötigt $(( required_kib / 1024 / 1024 )) GB, verfügbar $(( ${avail_kib:-0} / 1024 / 1024 )) GB."
+  fi
+  unset _stor_type
+fi
+_avail_kib=$(storage_available_kib "$VM_STORAGE")
+ok "Storage: ${VM_STORAGE} ($(( _avail_kib / 1024 / 1024 )) GB verfügbar)"
+_stor_type=$(storage_type "$VM_STORAGE")
+if storage_is_thin_type "$_stor_type"; then
+  reserve_kib=$(( _avail_kib - 10 * 1024 * 1024 ))
+  if (( reserve_kib < 2 * 1024 * 1024 )); then
+    log_warn "Wenig Reserve auf ${VM_STORAGE}: $(( _avail_kib / 1024 / 1024 )) GB frei im Thin-Pool (Installation braucht ca. 8 GB). Läuft, aber für Produktion mehr Platz schaffen."
   fi
 fi
-ok "Storage: ${VM_STORAGE} ($(( $(storage_available_kib "$VM_STORAGE") / 1024 / 1024 )) GB verfügbar)"
+unset _avail_kib _stor_type reserve_kib
 
 if ! SNIPPET_STORAGE=$(find_snippets_storage); then
   # Kein Snippets-Content aktiv: auf 'local' (Dir-Storage) nachrüsten
@@ -485,7 +914,7 @@ if ! SNIPPET_STORAGE=$(find_snippets_storage); then
       $1=="dir:" && $2=="local" { found=1; next }
       found && $1=="content" { print $2; exit }
       found && /^[a-z]+:/ { exit }
-    ' /etc/pve/storage.cfg 2>/dev/null || true)
+    ' "$STORAGE_CFG" 2>/dev/null || true)
     cur_content="${cur_content:-images,rootdir,iso,vztmpl,backup}"
     pvesm set local --content "${cur_content},snippets" >/dev/null 2>&1 || die "Konnte 'snippets' nicht auf 'local' aktivieren."
     SNIPPET_STORAGE="local"
@@ -505,14 +934,17 @@ resolve_ssh_key
 ok "SSH-Key: ${SSH_PUB_KEY:0:32}…"
 
 if [[ -z "$VM_ID" ]]; then
-  VM_ID=$(pvesh get /cluster/nextid 2>/dev/null | tr -d '"[:space:]' || true)
-  [[ "$VM_ID" =~ ^[0-9]+$ ]] || die "Nächste freie VM-ID nicht ermittelbar – mit --id angeben."
-fi
-
-if [[ -f "/etc/pve/qemu-server/${VM_ID}.conf" || -f "/etc/pve/lxc/${VM_ID}.conf" ]] \
-   || qm list 2>/dev/null | awk 'NR>1 {print $1}' | grep -qx "$VM_ID" \
-   || { command -v pct >/dev/null 2>&1 && pct list 2>/dev/null | awk 'NR>1 {print $1}' | grep -qx "$VM_ID"; }; then
-  die "VM-ID ${VM_ID} ist bereits belegt. Andere ID mit --id wählen."
+  existing_ids=$(find_vm_by_name "$VM_HOSTNAME")
+  if [[ -n "$existing_ids" ]]; then
+    existing_list=$(printf '%s' "$existing_ids" | tr '\n' ' ')
+    die "Bestehende Installation gefunden (VM $(echo "$existing_list" | xargs)). Nutze '--status --id <ID>' oder '--update --id <ID>'; für eine zweite Instanz --id <freie-ID> angeben."
+  fi
+  VM_ID=$(next_free_vm_id || true)
+  [[ -n "$VM_ID" ]] || die "Nächste freie VM-ID nicht ermittelbar – mit --id angeben."
+else
+  if vm_id_in_use "$VM_ID"; then
+    die "VM-ID ${VM_ID} ist bereits belegt. Andere ID mit --id wählen."
+  fi
 fi
 ok "VM-ID: ${VM_ID} (Name: ${VM_HOSTNAME})"
 
@@ -546,6 +978,19 @@ trap 'on_err "$BASH_COMMAND" "$LINENO"' ERR
 . /etc/haustechnik/install.conf
 
 say "Start $(date -Is) – OpenGewerk Haustechnik ${APP_VERSION_NUM}"
+
+# Cloud-Images laufen in UTC – auf deutsche Zeit stellen (Logs/Backup-Zeiten)
+timedatectl set-timezone Europe/Berlin 2>/dev/null || true
+
+apt_with_retry() {
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    if apt-get "$@"; then return 0; fi
+    echo "apt-get $* fehlgeschlagen – warte auf Lock (Versuch ${attempt}/5)..."
+    sleep 10
+  done
+  return 1
+}
 
 # 1) Data-Disk formatieren und als /var/lib/docker einhängen
 #    (Disk-Namen sda/sdb sind bei virtio-scsi nicht garantiert in Reihenfolge,
@@ -586,8 +1031,8 @@ chmod a+r /etc/apt/keyrings/docker.asc
 arch=$(dpkg --print-architecture)
 echo "deb [arch=$arch signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian ${VERSION_CODENAME} stable" > /etc/apt/sources.list.d/docker.list
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+apt_with_retry update -qq
+apt_with_retry install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 
 # containerd legt seine Image-Blobs unter /var/lib/containerd ab – das gehört
 # auf die Data-Disk, sonst läuft die 3-GB-System-Disk voll.
@@ -640,14 +1085,20 @@ echo "VM-IP: ${IP} -> Origin: ${ORIGIN}"
 say "TLS-Zertifikat und nginx Reverse Proxy einrichten"
 mkdir -p /etc/ssl/opengewerk-haustechnik
 if [ ! -f /etc/ssl/opengewerk-haustechnik/haustechnik.crt ]; then
+  cat > /etc/ssl/opengewerk-haustechnik/openssl.cnf <<CNF
+[req]
+distinguished_name = dn
+x509_extensions = v3_req
+prompt = no
+[dn]
+CN = ${IP}
+[v3_req]
+subjectAltName = IP:${IP}
+CNF
   openssl req -x509 -nodes -newkey rsa:2048 -days 3650 \
+    -config /etc/ssl/opengewerk-haustechnik/openssl.cnf \
     -keyout /etc/ssl/opengewerk-haustechnik/haustechnik.key \
-    -out /etc/ssl/opengewerk-haustechnik/haustechnik.crt \
-    -subj "/CN=${IP}" -addext "subjectAltName=IP:${IP}" 2>/dev/null \
-  || openssl req -x509 -nodes -newkey rsa:2048 -days 3650 \
-    -keyout /etc/ssl/opengewerk-haustechnik/haustechnik.key \
-    -out /etc/ssl/opengewerk-haustechnik/haustechnik.crt \
-    -subj "/CN=${IP}"
+    -out /etc/ssl/opengewerk-haustechnik/haustechnik.crt
   chmod 600 /etc/ssl/opengewerk-haustechnik/haustechnik.key
 fi
 cat > /etc/nginx/conf.d/opengewerk-haustechnik.conf <<'NGINX'
@@ -754,15 +1205,29 @@ done
 if [ "$REPLACED" -eq 0 ]; then
   NEW_LIST="${NEW_LIST:+${NEW_LIST},}${ORIGIN}"
 fi
-echo "TRUSTED_ORIGINS: '${CURRENT}' -> '${NEW_LIST}'"
-sed -i "s|^TRUSTED_ORIGINS=.*|TRUSTED_ORIGINS=${NEW_LIST}|" "$ENV_FILE"
-# Zertifikat mit neuer IP neu erzeugen und nginx neu laden
-openssl req -x509 -nodes -newkey rsa:2048 -days 3650 \
+# Zertifikat mit neuer IP neu erzeugen und nginx neu laden (vor .env-Änderung)
+mkdir -p /etc/ssl/opengewerk-haustechnik
+cat > /etc/ssl/opengewerk-haustechnik/openssl.cnf <<CNF
+[req]
+distinguished_name = dn
+x509_extensions = v3_req
+prompt = no
+[dn]
+CN = ${IP}
+[v3_req]
+subjectAltName = IP:${IP}
+CNF
+if ! openssl req -x509 -nodes -newkey rsa:2048 -days 3650 \
+  -config /etc/ssl/opengewerk-haustechnik/openssl.cnf \
   -keyout /etc/ssl/opengewerk-haustechnik/haustechnik.key \
-  -out /etc/ssl/opengewerk-haustechnik/haustechnik.crt \
-  -subj "/CN=${IP}" -addext "subjectAltName=IP:${IP}" >/dev/null 2>&1 || true
+  -out /etc/ssl/opengewerk-haustechnik/haustechnik.crt >/dev/null 2>&1; then
+  echo "Zertifikat konnte nicht erneuert werden – TRUSTED_ORIGINS bleibt unverändert." >&2
+  exit 1
+fi
 chmod 600 /etc/ssl/opengewerk-haustechnik/haustechnik.key 2>/dev/null || true
 systemctl reload nginx 2>/dev/null || true
+echo "TRUSTED_ORIGINS: '${CURRENT}' -> '${NEW_LIST}'"
+sed -i "s|^TRUSTED_ORIGINS=.*|TRUSTED_ORIGINS=${NEW_LIST}|" "$ENV_FILE"
 for _ in $(seq 1 30); do
   docker info >/dev/null 2>&1 && break
   sleep 2
@@ -937,8 +1402,6 @@ ok "System-Disk: 3 GB (Cloud-Image) · Data-Disk: ${VM_DISK} GB"
 qm set "$VM_ID" --cicustom "$SNIPPET_CUSTOM" >/dev/null
 ok "Cloud-Init User-Data zugewiesen"
 
-VM_MAC=$(qm config "$VM_ID" 2>/dev/null | sed -n 's/^net0:.*virtio=\([0-9A-Fa-f:]*\).*/\1/p' | head -n 1 || true)
-
 qm start "$VM_ID" >/dev/null
 ok "VM gestartet"
 
@@ -953,6 +1416,7 @@ log_info "Die VM installiert Docker + App inkl. Image-Downloads – typisch 5–
 start_ts=$(date +%s)
 last_print=$start_ts
 VM_IP=""
+attempt=0
 
 while :; do
   now=$(date +%s)
@@ -962,6 +1426,7 @@ while :; do
   fi
 
   sleep 10
+  attempt=$(( attempt + 1 ))
   now=$(date +%s)
   elapsed=$(( now - start_ts ))
 
@@ -981,10 +1446,20 @@ while :; do
     if [[ "$status" == failed:* ]]; then
       abort_install "Installation in der VM fehlgeschlagen: ${status#failed: }"
     fi
-    http_code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 "https://${VM_IP}/health" 2>/dev/null || true)
+    health_resp=$(curl -sk -w '\n%{http_code}' --max-time 5 "https://${VM_IP}/health" 2>/dev/null || true)
+    http_code=$(printf '%s\n' "$health_resp" | tail -n 1)
+    health_body=$(printf '%s\n' "$health_resp" | sed '$d')
     [[ "$http_code" =~ ^[0-9]{3}$ ]] || http_code="000"
-    if [[ "$status" == ok* && "$http_code" == "200" ]]; then
+    if [[ "$status" == ok* && "$http_code" == "200" && "$health_body" == *'"status"'* ]]; then
       break
+    fi
+    # IP ggf. per Guest-Agent auffrischen, falls Health nicht 200 (DHCP-Wechsel)
+    if [[ "$http_code" != "200" ]] && (( attempt % 6 == 0 )); then
+      new_ip=$(get_vm_ip)
+      if [[ -n "$new_ip" && "$new_ip" != "$VM_IP" ]]; then
+        log_warn "VM-IP hat sich geändert: ${VM_IP} -> ${new_ip}"
+        VM_IP="$new_ip"
+      fi
     fi
   fi
 
@@ -1058,8 +1533,10 @@ else
   printf '  (Vorlagen im App-Repo unter docker/proxy/). TRUSTED_ORIGINS in docker/.env ergänzen.\n'
 fi
 printf '\n'
-printf '  Deinstallation:\n'
-printf '    qm stop %s && qm destroy %s --purge\n' "$VM_ID" "$VM_ID"
-printf '    rm -f %s\n' "$USER_DATA_FILE"
+printf '  Status / Update / Deinstallation:\n'
+printf '    bash -c "$(curl -fsSL %s)" -- --status --id %s\n' "$APP_RAW_URL" "$VM_ID"
+printf '    bash -c "$(curl -fsSL %s)" -- --update --id %s\n' "$APP_RAW_URL" "$VM_ID"
+printf '    bash -c "$(curl -fsSL %s)" -- --uninstall --id %s --yes\n' "$APP_RAW_URL" "$VM_ID"
+printf '  (Snippet: %s)\n' "$USER_DATA_FILE"
 printf '%s════════════════════════════════════════════════════════════════%s\n' "$GREEN" "$NC"
 printf '\n'
