@@ -54,6 +54,7 @@ SSH_PUB_KEY="${SSH_PUB_KEY:-}"
 MODE="install"
 ASSUME_YES=0
 CURRENT_PHASE="Start"
+TIMEOUT_MIN=""
 
 # Laufzeit-Zustand (für Fehlerbehandlung/Cleanup)
 VM_CREATED=0
@@ -63,8 +64,8 @@ USER_DATA_FILE=""
 SNIPPET_STORAGE=""
 SNIPPET_CUSTOM=""
 
-# Wartezeit auf die Installation (Sekunden)
-WAIT_TIMEOUT=2100       # 35 Minuten (Image-Pulls + ClamAV-Start)
+# Wartezeit auf die Installation (Sekunden); per --timeout <Minuten> änderbar
+WAIT_TIMEOUT=3600       # 60 Minuten (Image-Pulls auf stark belasteten Hosts)
 
 # Farben (nur auf Terminal)
 if [[ -t 1 ]]; then
@@ -124,6 +125,7 @@ Optionen:
   --ssh-key <key|datei> SSH Public Key (default: ~/.ssh/id_*.pub)
   --version <tag>       Release-Tag, z. B. v0.3.0 (default: neuestes Release)
   --hostname <name>     VM-Hostname (default: ${VM_HOSTNAME})
+  --timeout <min>       Max. Wartezeit auf die Installation (default: 60)
   --keep-vm             VM bei Fehler nicht automatisch löschen
   --status              Status einer Installation anzeigen (mit --id oder per Name)
   --update              Bestehende VM auf das neueste Release aktualisieren
@@ -224,6 +226,7 @@ while [[ $# -gt 0 ]]; do
     --ssh-key)    need_value "$@"; SSH_PUB_KEY=$(clean_arg "$2"); shift 2 ;;
     --version)    need_value "$@"; APP_VERSION=$(clean_arg "$2"); shift 2 ;;
     --hostname)   need_value "$@"; VM_HOSTNAME=$(clean_arg "$2"); shift 2 ;;
+    --timeout)    need_value "$@"; TIMEOUT_MIN=$(clean_arg "$2"); shift 2 ;;
     --status)     MODE="status"; shift ;;
     --update)     MODE="update"; shift ;;
     --uninstall)  MODE="uninstall"; shift ;;
@@ -260,6 +263,11 @@ if [[ -n "$STATIC_IP" || -n "$STATIC_GW" ]]; then
   for o in "$o1" "$o2" "$o3" "$o4"; do (( o <= 255 )) || die "--ip enthält ein ungültiges Oktett."; done
   IFS='.' read -r g1 g2 g3 g4 <<< "$STATIC_GW"
   for o in "$g1" "$g2" "$g3" "$g4"; do (( o <= 255 )) || die "--gw enthält ein ungültiges Oktett."; done
+fi
+if [[ -n "$TIMEOUT_MIN" ]]; then
+  [[ "$TIMEOUT_MIN" =~ ^[0-9]+$ ]] && (( TIMEOUT_MIN >= 5 && TIMEOUT_MIN <= 240 )) \
+    || die "--timeout muss zwischen 5 und 240 Minuten liegen."
+  WAIT_TIMEOUT=$(( TIMEOUT_MIN * 60 ))
 fi
 if [[ -n "$APP_VERSION" ]]; then
   APP_VERSION="${APP_VERSION#v}"
@@ -412,7 +420,12 @@ ensure_cloud_image() {
 resolve_release() {
   local api tag tarball
 
-  if [[ -n "$APP_VERSION" ]]; then
+  if [[ -n "$TIMEOUT_MIN" ]]; then
+  [[ "$TIMEOUT_MIN" =~ ^[0-9]+$ ]] && (( TIMEOUT_MIN >= 5 && TIMEOUT_MIN <= 240 )) \
+    || die "--timeout muss zwischen 5 und 240 Minuten liegen."
+  WAIT_TIMEOUT=$(( TIMEOUT_MIN * 60 ))
+fi
+if [[ -n "$APP_VERSION" ]]; then
     APP_VERSION_TAG="$APP_VERSION"
   else
     tag=$(curl -fsSL --max-time 20 "https://api.github.com/repos/${APP_REPO}/releases/latest" 2>/dev/null \
@@ -1411,7 +1424,7 @@ ok "VM gestartet"
 
 step "Installation abwarten (Health-Check)"
 
-log_info "Die VM installiert Docker + App inkl. Image-Downloads – typisch 5–15 Minuten."
+log_info "Die VM installiert Docker + App inkl. Image-Downloads – typisch 5–15 Minuten (auf belasteten Hosts bis $(( WAIT_TIMEOUT / 60 )) Min)."
 
 start_ts=$(date +%s)
 last_print=$start_ts

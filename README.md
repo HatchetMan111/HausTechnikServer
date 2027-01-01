@@ -77,6 +77,7 @@ chmod +x /tmp/install.sh
 | `--ssh-key <key\|datei>` | SSH Public Key oder Pfad zur `.pub` | aus `~/.ssh/` |
 | `--version <tag>` | Release-Tag, z. B. `v0.3.0` | neuestes Release |
 | `--hostname <name>` | VM-Hostname | `opengewerk-haustechnik` |
+| `--timeout <min>` | Max. Wartezeit auf die Installation (5–240) | 60 |
 | `--keep-vm` | VM bei Fehler nicht löschen | aus |
 | `--status` | Status der VM/App anzeigen (mit `--id` oder per Name) | – |
 | `--update` | Bestehende VM auf das neueste Release aktualisieren | – |
